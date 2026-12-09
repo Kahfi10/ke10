@@ -1,0 +1,29 @@
+-r requirements-dev.txt
+
+# Catatan ComputeHub UNISMUH (panduan-mahasiswa.pdf):
+# PyTorch + CUDA sudah terpasang secara bawaan di server ComputeHub
+# (Python 3.10–3.12: PyTorch 2.5.1 + CUDA 12.1; gunakan Python 3.11 atau 3.10).
+# JANGAN install ulang torch/torchvision agar tidak memboroskan kuota /persist.
+
+# Graph Neural Networks & Medical Deep Learning
+torch-geometric>=2.5
+monai>=1.3
+
+# Medical Imaging, Registration, & Radiomics
+SimpleITK>=2.3
+nibabel>=5.2
+pydicom>=2.4
+highdicom>=0.22
+pyradiomics>=3.1
+tcia-utils>=2.1
+TotalSegmentator>=2.2
+antspyx>=0.4
+
+# Google Drive Public Download & Scientific Baselines
+gdown>=5.1
+scipy>=1.12
+statsmodels>=0.14
+xgboost>=2.0
+lightgbm>=4.3
+matplotlib>=3.8
+seaborn>=0.13

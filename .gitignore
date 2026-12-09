@@ -1,0 +1,28 @@
+# Data & Artifacts
+data/
+outputs/
+checkpoints/
+logs/
+*.nii
+*.nii.gz
+*.mha
+*.mhd
+*.raw
+*.dcm
+*.zip
+*.tar
+*.tar.gz
+
+# Python environments & caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+*.egg-info/
+build/
+dist/
+.ipynb_checkpoints/
+.DS_Store
+Thumbs.db

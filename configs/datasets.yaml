@@ -1,0 +1,63 @@
+datasets:
+  spider:
+    name: "SPIDER"
+    source: "zenodo"
+    record_id: "10159290"
+    doi: "10.5281/zenodo.10159290"
+    modality: "MRI"
+    format: "mha"
+    has_sacrum_mask: false
+    expected_patients: 218
+    role: "segmentation_and_mri_domain"
+    raw_subdir: "raw/spider"
+
+  spine_mets_ct_seg:
+    name: "Spine-Mets-CT-SEG"
+    source: "tcia"
+    collection: "Spine-Mets-CT-SEG"
+    modality: "CT"
+    format: "dicom"
+    expected_patients: 55
+    role: "primary_supervised_cohort"
+    raw_subdir: "raw/spine_mets_ct_seg"
+
+  cc_tumor_heterogeneity:
+    name: "CC-Tumor-Heterogeneity"
+    source: "tcia"
+    collection: "CC-Tumor-Heterogeneity"
+    modality: "MRI_PET_CT"
+    format: "dicom"
+    expected_patients: 23
+    role: "longitudinal_pelvis_rt"
+    raw_subdir: "raw/cc_tumor_heterogeneity"
+
+  tcga_cesc:
+    name: "TCGA-CESC"
+    source: "tcia"
+    collection: "TCGA-CESC"
+    modality: "MRI_CT"
+    format: "dicom"
+    role: "external_pelvis_consistency"
+    raw_subdir: "raw/tcga_cesc"
+
+  openkbp:
+    name: "OpenKBP"
+    source: "github"
+    repo_url: "https://github.com/ababier/open-kbp.git"
+    archive_url: "https://github.com/ababier/open-kbp/archive/refs/heads/master.zip"
+    modality: "CT_RTDOSE"
+    format: "csv_bundle"
+    expected_patients: 340
+    role: "rtdose_calibration"
+    raw_subdir: "raw/openkbp"
+
+preprocessing:
+  target_spacing_mm: [1.0, 1.0, 1.0]
+  canonical_orientation: "RAS"
+  ct_bone_window: [400, 1800]
+  alpha_beta_bone_gy: 3.0
+
+splitting:
+  seed: 42
+  holdout_ratio: 0.2
+  n_folds: 5

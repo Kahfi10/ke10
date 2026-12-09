@@ -1,0 +1,76 @@
+"""Unit tests for the CPU-only ComputeHub Phase 1 batch job runner."""
+
+from __future__ import annotations
+
+import importlib
+from pathlib import Path
+from unittest.mock import patch
+
+
+def test_phase1_job_dry_run_calls_all_five_datasets(tmp_path: Path) -> None:
+    job_mod = importlib.import_module("scripts.run_computehub_phase1_job")
+    # Ensure script executes without importing torch
+    assert "torch" not in importlib.sys.modules
+
+    with patch.object(
+        job_mod,
+        "download_zenodo_dataset",
+        return_value={"status": "dry_run", "file_count": 4},
+    ) as mock_zen, patch.object(
+        job_mod,
+        "download_tcia_collection",
+        return_value={"status": "dry_run", "series_count": 10},
+    ) as mock_tcia, patch.object(
+        job_mod,
+        "download_openkbp",
+        return_value={"status": "dry_run"},
+    ) as mock_kbp:
+        exit_code = job_mod.main(
+            [
+                "--dataset",
+                "all",
+                "--mode",
+                "dry-run",
+                "--data-root",
+                str(tmp_path / "data"),
+            ]
+        )
+
+    assert exit_code == 0
+    assert mock_zen.call_count == 1
+    assert mock_zen.call_args.kwargs["dry_run"] is True
+    assert mock_tcia.call_count == 3
+    assert all(c.kwargs["dry_run"] is True for c in mock_tcia.call_args_list)
+    assert mock_kbp.call_count == 1
+    assert mock_kbp.call_args.kwargs["dry_run"] is True
+
+
+def test_phase1_job_hemat_filters_cc_modalities_and_audits(tmp_path: Path) -> None:
+    job_mod = importlib.import_module("scripts.run_computehub_phase1_job")
+    data_root = tmp_path / "data"
+    audit_dir = tmp_path / "audit"
+
+    with patch.object(
+        job_mod,
+        "download_tcia_collection",
+        return_value={"status": "completed", "downloaded_series": 2},
+    ) as mock_tcia:
+        exit_code = job_mod.main(
+            [
+                "--dataset",
+                "cc_tumor_heterogeneity",
+                "--mode",
+                "hemat",
+                "--data-root",
+                str(data_root),
+                "--audit-dir",
+                str(audit_dir),
+            ]
+        )
+
+    assert exit_code == 0
+    assert mock_tcia.call_count == 1
+    assert mock_tcia.call_args.kwargs["modalities"] == ["MR", "RTSTRUCT", "REG"]
+    assert mock_tcia.call_args.kwargs["dry_run"] is False
+    assert (audit_dir / "data_audit_report.json").exists()
+    assert (audit_dir / "data_audit_summary.md").exists()
