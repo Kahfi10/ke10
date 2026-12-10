@@ -12,9 +12,14 @@ Rencana metodologi lengkap tersedia di [`rencana_kerja_riset_q1_pi_cmgt.md`](ren
 .
 ├── configs/
 │   └── datasets.yaml                  # Konfigurasi 5 dataset publik, parameter preprocessing & splitting
+├── job_phase1_dryrun.py               # Entrypoint ComputeHub (Submit Job): uji manifest tanpa unduh besar
+├── job_phase1_hemat.py                # Entrypoint ComputeHub (Submit Job): unduh + audit mode hemat (~50 GB)
+├── job_phase1_full.py                 # Entrypoint ComputeHub (Submit Job): unduh + audit mode penuh (~65 GB)
+├── job_phase1_preprocess.py           # Entrypoint ComputeHub (Submit Job): konversi NIfTI 1mm RAS, N4, reg, & split
 ├── scripts/
 │   ├── setup_computehub.sh            # Setup library tambahan di ComputeHub UNISMUH (tanpa .venv)
 │   ├── run_computehub_phase1_job.py   # Job Batch Fase 1 (CPU-only, 0 menit kuota GPU, aman saat laptop mati)
+│   ├── run_phase1_preprocess.py       # CLI Preprocessing Fase 1 (NIfTI 1mm RAS, N4, registrasi, split)
 │   ├── download_datasets.py           # CLI unduh otomatis (Zenodo, TCIA NBIA REST API, OpenKBP)
 │   ├── audit_datasets.py              # CLI audit integritas file & ringkasan JSON/Markdown
 │   └── create_patient_splits.py       # CLI pembuat hold-out + 5-fold CV anti-data-leakage
@@ -49,19 +54,19 @@ Rencana metodologi lengkap tersedia di [`rencana_kerja_riset_q1_pi_cmgt.md`](ren
 bash scripts/setup_computehub.sh
 ```
 
-### 2. Uji Manifest Tanpa Mengunduh File Besar (`--mode dry-run`)
+### 2. Submit Job Batch via Form ComputeHub (`Daftar Job -> Submit Job`)
+
+Pada form **Submit job baru**, Anda bisa memakai tab **Upload Folder** atau **GitHub**, pilih **Versi Python: `3.11`**, lalu isi **Entrypoint** dengan salah satu file siap-jalan di root proyek (tanpa argumen tambahan, **0 menit kuota GPU**):
+
+* `job_phase1_dryrun.py` — Uji manifest & koneksi Zenodo/TCIA/OpenKBP tanpa mengunduh file besar.
+* `job_phase1_hemat.py` — Unduh & audit mode hemat (~50 GB raw, filter `CC-Tumor-Heterogeneity` ke `MR/RTSTRUCT/REG` + hapus ZIP SPIDER setelah audit lulus).
+* `job_phase1_full.py` — Unduh & audit mode penuh (~65 GB raw, cocok setelah tambahan storage 200 GB aktif).
+
+Atau lewat Terminal (`Ctrl+\``) dengan CLI langsung:
 
 ```bash
 python3 scripts/run_computehub_phase1_job.py --dataset all --mode dry-run
-```
-
-### 3. Submit Job Batch Fase 1 (Laptop Boleh Mati Total, 0 Menit Kuota GPU)
-
-```bash
-# Mode hemat: filter CC-Tumor-Heterogeneity ke MR/RTSTRUCT/REG (~50 GB raw, hemat ~12.5 GB)
 python3 scripts/run_computehub_phase1_job.py --dataset all --mode hemat --cleanup-spider-zips
-
-# Atau mode penuh (~65 GB raw) setelah tambahan storage 200 GB aktif:
 python3 scripts/run_computehub_phase1_job.py --dataset all --mode full
 ```
 
@@ -79,6 +84,16 @@ python3 scripts/create_patient_splits.py \
   --n-folds 5 \
   --seed 42
 ```
+
+### 5. Preprocessing NIfTI Isotropik 1mm RAS, N4, & Patient Split (Fase 1 Lanjutan)
+
+Setelah semua 5 dataset lolos audit (`present`), jalankan **Entrypoint `job_phase1_preprocess.py`** di **Submit Job** (Python `3.11`, **0 menit kuota GPU**) atau lewat Terminal:
+
+```bash
+python3 scripts/run_phase1_preprocess.py --dataset all --workers 16
+```
+
+Keluaran tersimpan di `<data_root>/preprocessed/` (`preprocessed_manifest.csv`, `phase1_preprocessing_summary.json`, serta `splits/patient_splits.csv` & `splits/patient_splits.json`).
 
 ---
 

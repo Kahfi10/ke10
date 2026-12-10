@@ -74,3 +74,29 @@ def test_phase1_job_hemat_filters_cc_modalities_and_audits(tmp_path: Path) -> No
     assert mock_tcia.call_args.kwargs["dry_run"] is False
     assert (audit_dir / "data_audit_report.json").exists()
     assert (audit_dir / "data_audit_summary.md").exists()
+
+
+def test_root_entrypoints_delegate_correctly() -> None:
+    dry_mod = importlib.import_module("job_phase1_dryrun")
+    hemat_mod = importlib.import_module("job_phase1_hemat")
+    full_mod = importlib.import_module("job_phase1_full")
+    job_mod = importlib.import_module("scripts.run_computehub_phase1_job")
+
+    assert "torch" not in importlib.sys.modules
+
+    with patch.object(job_mod, "main", return_value=0) as mock_main:
+        assert dry_mod.run() == 0
+        assert hemat_mod.run() == 0
+        assert full_mod.run() == 0
+
+    assert mock_main.call_count == 3
+    assert mock_main.call_args_list[0].args[0] == ["--dataset", "all", "--mode", "dry-run"]
+    assert mock_main.call_args_list[1].args[0] == [
+        "--dataset",
+        "all",
+        "--mode",
+        "hemat",
+        "--cleanup-spider-zips",
+    ]
+    assert mock_main.call_args_list[2].args[0] == ["--dataset", "all", "--mode", "full"]
+

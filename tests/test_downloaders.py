@@ -197,3 +197,49 @@ def test_openkbp_dry_run_and_zip_fallback(tmp_path: Path) -> None:
     assert res["status"] == "completed"
     assert res["has_all_splits"] is True
     assert res["total_patients"] == 3
+
+
+def test_zenodo_parallel_range_download(tmp_path: Path, monkeypatch) -> None:
+    payload = b"A" * (6 * 1024 * 1024)  # 6 MiB to trigger parallel range path
+    payload_md5 = hashlib.md5(payload).hexdigest()
+
+    meta_resp = MagicMock()
+    meta_resp.json.return_value = {
+        "doi": "10.5281/zenodo.10159290",
+        "metadata": {"title": "SPIDER"},
+        "files": [
+            {
+                "key": "large.bin",
+                "size": len(payload),
+                "checksum": f"md5:{payload_md5}",
+                "links": {"self": "https://zenodo.org/api/files/large.bin"},
+            }
+        ],
+    }
+
+    head_resp = MagicMock()
+    head_resp.status_code = 200
+    head_resp.headers = {"Accept-Ranges": "bytes"}
+
+    def fake_get(url, stream=False, timeout=60, headers=None):
+        if "records/" in url:
+            return meta_resp
+        range_hdr = (headers or {}).get("Range", "")
+        assert range_hdr.startswith("bytes=")
+        start_s, end_s = range_hdr.replace("bytes=", "").split("-")
+        start, end = int(start_s), int(end_s)
+        chunk_resp = MagicMock()
+        chunk_resp.status_code = 206
+        chunk_resp.iter_content.return_value = [payload[start : end + 1]]
+        return chunk_resp
+
+    monkeypatch.setattr("pi_cmgt.data.zenodo_downloader.requests.head", lambda *a, **k: head_resp)
+    monkeypatch.setattr("pi_cmgt.data.zenodo_downloader.requests.get", fake_get)
+
+    out_dir = tmp_path / "spider_parallel"
+    res = download_zenodo_dataset(
+        "10159290", out_dir, dry_run=False, extract_zips=False, num_workers=2
+    )
+    assert res["status"] == "completed"
+    assert res["downloaded"] == ["large.bin"]
+    assert (out_dir / "large.bin").read_bytes() == payload
