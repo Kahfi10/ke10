@@ -100,3 +100,13 @@ def test_root_entrypoints_delegate_correctly() -> None:
     ]
     assert mock_main.call_args_list[2].args[0] == ["--dataset", "all", "--mode", "full"]
 
+
+def test_default_main_entrypoint_runs_phase1_preprocess(monkeypatch) -> None:
+    main_mod = importlib.import_module("main")
+    prep_mod = importlib.import_module("job_phase1_preprocess")
+
+    monkeypatch.delenv("PI_CMGT_ENTRYPOINT", raising=False)
+    with patch.object(prep_mod, "run", return_value=0) as mock_prep_run:
+        assert main_mod.main() == 0
+    mock_prep_run.assert_called_once_with()
+
