@@ -1,8 +1,8 @@
 # Data & Artifacts
-data/
-outputs/
-checkpoints/
-logs/
+/data/
+/outputs/
+/checkpoints/
+/logs/
 *.nii
 *.nii.gz
 *.mha
