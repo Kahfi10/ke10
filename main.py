@@ -20,7 +20,7 @@ for path_str in (str(REPO_ROOT), str(SRC_DIR)):
 
 
 def main() -> int:
-    target_name = os.environ.get("PI_CMGT_ENTRYPOINT", "job_phase1_inspect").strip()
+    target_name = os.environ.get("PI_CMGT_ENTRYPOINT", "job_phase1_preprocess").strip()
     mod = importlib.import_module(target_name)
     return int(mod.run())
 

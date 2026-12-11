@@ -12,7 +12,11 @@ import numpy as np
 logger = logging.getLogger(__name__)
 
 
+_SITK_CONFIGURED = False
+
+
 def _require_sitk() -> Any:
+    global _SITK_CONFIGURED
     try:
         import SimpleITK as sitk  # type: ignore[import-not-found]
     except ImportError as exc:
@@ -20,6 +24,10 @@ def _require_sitk() -> Any:
             "SimpleITK is required for 3D medical volume preprocessing. "
             "Install it via 'pip install SimpleITK'."
         ) from exc
+    if not _SITK_CONFIGURED:
+        # Prevent ITK from spawning 64 internal threads inside every worker process (OOM risk)
+        sitk.ProcessObject.SetGlobalDefaultNumberOfThreads(1)
+        _SITK_CONFIGURED = True
     return sitk
 
 

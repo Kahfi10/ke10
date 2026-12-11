@@ -28,6 +28,7 @@ REQUIRED_MEDICAL_PKGS = (
     ("nibabel", "nibabel>=5.2"),
     ("pydicom", "pydicom>=2.4"),
     ("highdicom", "highdicom>=0.22"),
+    ("openpyxl", "openpyxl>=3.1"),
 )
 
 
@@ -49,11 +50,13 @@ def ensure_medical_packages() -> None:
 def run() -> int:
     """Ensure preprocessing dependencies and run parallel Phase 1 preprocessing."""
     ensure_medical_packages()
-    from scripts import run_phase1_preprocess
+    from scripts import inspect_phase1_and_clinical, run_phase1_preprocess
 
-    exit_code = run_phase1_preprocess.main(["--dataset", "all", "--workers", "16"])
+    exit_code = run_phase1_preprocess.main(["--dataset", "all", "--workers", "4"])
+    if exit_code == 0:
+        exit_code = inspect_phase1_and_clinical.main([])
     print(
-        "Selesai preprocessing Fase 1! Output NIfTI, manifest, dan split tersimpan di /persist/pi_cmgt_data/preprocessed/."
+        "Selesai preprocessing Fase 1 & inspeksi klinis! Output NIfTI, manifest, dan split tersimpan di /persist/pi_cmgt_data/preprocessed/."
     )
     return exit_code
 

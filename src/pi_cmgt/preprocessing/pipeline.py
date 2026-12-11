@@ -548,25 +548,61 @@ def run_phase1_preprocessing(
             image_tasks.extend(imgs)
             overlay_tasks.extend(ovs)
 
-    max_workers = workers if workers and workers > 0 else min(16, max(1, (os.cpu_count() or 4) - 2))
+    max_workers = (
+        workers
+        if workers and workers > 0
+        else min(4, max(1, os.cpu_count() or 2))
+    )
     manifest_rows: list[dict[str, Any]] = []
     errors: list[dict[str, str]] = []
 
-    if image_tasks:
-        with ProcessPoolExecutor(max_workers=max_workers) as pool:
-            futs = {pool.submit(_run_single_image_task, t): t for t in image_tasks}
-            for fut in tqdm(as_completed(futs), total=len(futs), desc="Phase1 Volume Prep", unit="vol"):
-                task = futs[fut]
+    def _create_pool(n_workers: int):
+        try:
+            return ProcessPoolExecutor(max_workers=n_workers, max_tasks_per_child=12)
+        except TypeError:
+            return ProcessPoolExecutor(max_workers=n_workers)
+
+    def _run_batch(batch_tasks: list[dict[str, Any]], pbar: Any) -> None:
+        done_uids: set[str] = set()
+        try:
+            with _create_pool(max_workers) as pool:
+                futs = {pool.submit(_run_single_image_task, t): t for t in batch_tasks}
+                for fut in as_completed(futs):
+                    task = futs[fut]
+                    uid = str(task.get("series_uid"))
+                    try:
+                        manifest_rows.append(fut.result())
+                        done_uids.add(uid)
+                    except Exception as exc:
+                        logger.error("Failed volume task %s: %s", uid, exc)
+                        errors.append({"series_uid": uid, "error": str(exc)})
+                        done_uids.add(uid)
+                    pbar.update(1)
+        except Exception as pool_exc:
+            # Recover remaining tasks one-by-one in fresh single-worker pools if a worker crashed
+            logger.warning("Worker pool interrupted (%s); recovering remaining tasks individually", pool_exc)
+            for task in batch_tasks:
+                uid = str(task.get("series_uid"))
+                if uid in done_uids:
+                    continue
                 try:
-                    manifest_rows.append(fut.result())
+                    with _create_pool(1) as solo_pool:
+                        manifest_rows.append(solo_pool.submit(_run_single_image_task, task).result())
                 except Exception as exc:
-                    logger.error("Failed volume task %s: %s", task.get("series_uid"), exc)
-                    errors.append({"series_uid": str(task.get("series_uid")), "error": str(exc)})
+                    logger.error("Failed volume task %s during recovery: %s", uid, exc)
+                    errors.append({"series_uid": uid, "error": str(exc)})
+                pbar.update(1)
+
+    if image_tasks:
+        batch_size = 24
+        with tqdm(total=len(image_tasks), desc="Phase1 Volume Prep", unit="vol") as pbar:
+            for start in range(0, len(image_tasks), batch_size):
+                _run_batch(image_tasks[start : start + batch_size], pbar)
 
     overlay_tasks = _attach_valid_ref_images(overlay_tasks, manifest_rows)
     overlay_converted = 0
     if overlay_tasks:
-        with ProcessPoolExecutor(max_workers=max_workers) as pool:
+        with _create_pool(max_workers) as pool:
             futs = {pool.submit(_run_single_overlay_task, t): t for t in overlay_tasks}
             for fut in tqdm(as_completed(futs), total=len(futs), desc="Phase1 Masks/RTSTRUCT", unit="mask"):
                 task = futs[fut]
@@ -633,7 +669,7 @@ def run_phase1_preprocessing(
 
                 reg_count = 0
                 if reg_tasks:
-                    with ProcessPoolExecutor(max_workers=max_workers) as pool:
+                    with _create_pool(max_workers) as pool:
                         futs = {
                             pool.submit(_run_single_registration_task, t): t
                             for t in reg_tasks

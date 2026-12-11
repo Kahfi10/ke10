@@ -157,13 +157,15 @@ def test_run_phase1_preprocessing_pipeline_and_entrypoint(tmp_path: Path) -> Non
     # Verify entrypoint delegation without importing torch
     job_mod = importlib.import_module("job_phase1_preprocess")
     cli_mod = importlib.import_module("scripts.run_phase1_preprocess")
+    inspect_cli_mod = importlib.import_module("scripts.inspect_phase1_and_clinical")
     assert "torch" not in importlib.sys.modules
 
     with patch.object(job_mod, "ensure_medical_packages"), patch.object(
         cli_mod, "main", return_value=0
-    ) as mock_cli:
+    ) as mock_cli, patch.object(inspect_cli_mod, "main", return_value=0) as mock_inspect:
         assert job_mod.run() == 0
-    mock_cli.assert_called_once_with(["--dataset", "all", "--workers", "16"])
+    mock_cli.assert_called_once_with(["--dataset", "all", "--workers", "4"])
+    mock_inspect.assert_called_once_with([])
 
 
 def test_official_tcia_clinical_scoring_and_manifest_inspection(tmp_path: Path) -> None:
