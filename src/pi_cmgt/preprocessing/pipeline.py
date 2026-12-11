@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import logging
+import multiprocessing as mp
 import os
 import re
+import time
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
@@ -241,6 +243,99 @@ def _run_single_registration_task(task: dict[str, Any]) -> dict[str, Any]:
         out_warped_nii=Path(task["warped_nii"]),
         overwrite=bool(task["overwrite"]),
     )
+
+
+def _reg_process_worker(task: dict[str, Any], result_queue: Any) -> None:
+    try:
+        res = _run_single_registration_task(task)
+        result_queue.put(("ok", str(res.get("status", "registered"))))
+    except Exception as exc:
+        result_queue.put(("err", str(exc)))
+
+
+def _run_registrations_with_timeout(
+    reg_tasks: list[dict[str, Any]],
+    *,
+    max_workers: int = 2,
+    per_task_timeout: float = 180.0,
+) -> dict[str, int]:
+    """Run longitudinal registrations with pre-skip and a hard per-task wall-clock timeout."""
+    pending = [
+        t
+        for t in reg_tasks
+        if t.get("overwrite") or not Path(str(t["warped_nii"])).exists()
+    ]
+    skipped = len(reg_tasks) - len(pending)
+    logger.info(
+        "Longitudinal registrations: %d total, %d already exist, %d pending",
+        len(reg_tasks),
+        skipped,
+        len(pending),
+    )
+    if not pending:
+        return {"total": len(reg_tasks), "skipped": skipped, "completed": 0, "failed": 0}
+
+    ctx = mp.get_context("spawn")
+    worker_limit = max(1, min(max_workers, 2))
+    completed = 0
+    failed = 0
+
+    with tqdm(total=len(pending), desc="Phase1 Longitudinal Reg", unit="reg") as pbar:
+        for start in range(0, len(pending), worker_limit):
+            batch = pending[start : start + worker_limit]
+            procs: list[tuple[dict[str, Any], Any, Any, float]] = []
+            for task in batch:
+                logger.info(
+                    "Registering %s -> %s",
+                    task.get("patient_id"),
+                    Path(str(task["moving_nii"])).name,
+                )
+                q = ctx.Queue(maxsize=1)
+                proc = ctx.Process(target=_reg_process_worker, args=(task, q))
+                proc.start()
+                procs.append((task, proc, q, time.monotonic()))
+
+            deadline = time.monotonic() + per_task_timeout
+            for task, proc, q, _ in procs:
+                remaining = max(0.1, deadline - time.monotonic())
+                proc.join(timeout=remaining)
+                if proc.is_alive():
+                    logger.warning(
+                        "Longitudinal reg timed out (>%.0fs) for %s (%s); terminating worker",
+                        per_task_timeout,
+                        task.get("patient_id"),
+                        Path(str(task["moving_nii"])).name,
+                    )
+                    proc.terminate()
+                    proc.join(timeout=5)
+                    if proc.is_alive():
+                        proc.kill()
+                        proc.join(timeout=2)
+                    failed += 1
+                else:
+                    status = "err"
+                    msg = f"exitcode={proc.exitcode}"
+                    try:
+                        status, msg = q.get(timeout=1.0)
+                    except Exception:
+                        pass
+                    if status == "ok":
+                        completed += 1
+                    else:
+                        logger.warning("Reg failed for %s: %s", task.get("patient_id"), msg)
+                        failed += 1
+                try:
+                    q.close()
+                except Exception:
+                    pass
+                pbar.update(1)
+
+    return {
+        "total": len(reg_tasks),
+        "skipped": skipped,
+        "completed": completed,
+        "failed": failed,
+    }
 
 
 def _attach_valid_ref_images(
@@ -673,32 +768,11 @@ def run_phase1_preprocessing(
                             }
                         )
 
-                reg_count = 0
                 if reg_tasks:
-                    with _create_pool(max_workers) as pool:
-                        futs = {
-                            pool.submit(_run_single_registration_task, t): t
-                            for t in reg_tasks
-                        }
-                        for fut in tqdm(
-                            as_completed(futs),
-                            total=len(futs),
-                            desc="Phase1 Longitudinal Reg",
-                            unit="reg",
-                        ):
-                            t = futs[fut]
-                            try:
-                                fut.result()
-                                reg_count += 1
-                            except Exception as exc:
-                                logger.warning(
-                                    "Longitudinal reg failed for %s: %s",
-                                    t["patient_id"],
-                                    exc,
-                                )
-                logger.info(
-                    "Completed %d/%d longitudinal registrations", reg_count, len(reg_tasks)
-                )
+                    reg_stats = _run_registrations_with_timeout(
+                        reg_tasks, max_workers=min(2, max_workers), per_task_timeout=180.0
+                    )
+                    logger.info("Longitudinal registration summary: %s", reg_stats)
 
     # Parse clinical ground-truth (Feature-Target Isolation)
     spine_cfg = datasets_cfg.get("spine_mets_ct_seg", {})
@@ -1132,22 +1206,10 @@ def finalize_phase1_from_preprocessed(
                         )
 
                 if reg_tasks:
-                    with _create_pool(max(1, workers)) as pool:
-                        futs = {
-                            pool.submit(_run_single_registration_task, t): t
-                            for t in reg_tasks
-                        }
-                        for fut in tqdm(
-                            as_completed(futs),
-                            total=len(futs),
-                            desc="Phase1 Longitudinal Reg",
-                            unit="reg",
-                        ):
-                            t = futs[fut]
-                            try:
-                                fut.result()
-                            except Exception as exc:
-                                logger.warning("Reg failed for %s: %s", t["patient_id"], exc)
+                    reg_stats = _run_registrations_with_timeout(
+                        reg_tasks, max_workers=min(2, max(1, workers)), per_task_timeout=180.0
+                    )
+                    logger.info("Longitudinal registration summary: %s", reg_stats)
 
     manifest_csv = prep_root / "preprocessed_manifest.csv"
     manifest_df.to_csv(manifest_csv, index=False)

@@ -335,3 +335,73 @@ def test_finalize_phase1_from_preprocessed_rebuilds_all_four_datasets(tmp_path: 
     verify_zero_leakage(
         json.loads((prep_root / "splits/patient_splits.json").read_text(encoding="utf-8"))
     )
+
+
+def test_run_registrations_with_timeout_skips_and_handles_timeout(tmp_path: Path) -> None:
+    import time
+    from pi_cmgt.preprocessing import pipeline as pl
+
+    existing = tmp_path / "already.nii.gz"
+    existing.write_bytes(b"done")
+    slow_out = tmp_path / "slow.nii.gz"
+
+    tasks = [
+        {
+            "patient_id": "P1",
+            "fixed_nii": str(tmp_path / "f.nii.gz"),
+            "moving_nii": str(tmp_path / "m1.nii.gz"),
+            "warped_nii": str(existing),
+            "overwrite": False,
+        },
+        {
+            "patient_id": "P2",
+            "fixed_nii": str(tmp_path / "f.nii.gz"),
+            "moving_nii": str(tmp_path / "m2.nii.gz"),
+            "warped_nii": str(slow_out),
+            "overwrite": False,
+        },
+    ]
+
+    # Verify timeout guard catches hung registration worker cleanly without hanging
+    class _FakeSlowProc:
+        def __init__(self, target=None, args=()):
+            self.exitcode = None
+            self._alive = True
+
+        def start(self):
+            pass
+
+        def join(self, timeout=None):
+            pass
+
+        def is_alive(self):
+            return self._alive
+
+        def terminate(self):
+            self._alive = False
+
+        def kill(self):
+            self._alive = False
+
+    class _FakeCtx:
+        def Queue(self, maxsize=1):
+            class _Q:
+                def empty(self):
+                    return True
+
+                def get(self, timeout=None):
+                    raise TimeoutError
+
+                def close(self):
+                    pass
+
+            return _Q()
+
+        def Process(self, target=None, args=()):
+            return _FakeSlowProc(target=target, args=args)
+
+    with patch.object(pl.mp, "get_context", return_value=_FakeCtx()):
+        stats = pl._run_registrations_with_timeout(
+            tasks, max_workers=1, per_task_timeout=0.1
+        )
+    assert stats == {"total": 2, "skipped": 1, "completed": 0, "failed": 1}
