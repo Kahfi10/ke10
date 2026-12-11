@@ -276,3 +276,62 @@ def test_official_tcia_clinical_scoring_and_manifest_inspection(tmp_path: Path) 
     verify_zero_leakage(
         json.loads((prep_root / "splits/patient_splits.json").read_text(encoding="utf-8"))
     )
+
+
+def test_finalize_phase1_from_preprocessed_rebuilds_all_four_datasets(tmp_path: Path) -> None:
+    import nibabel as nib
+
+    from pi_cmgt.preprocessing.pipeline import finalize_phase1_from_preprocessed
+
+    cfg = load_dataset_config()
+    data_root = tmp_path / "data"
+    prep_root = data_root / "preprocessed"
+    clin_dir = data_root / "raw/spine_mets_ct_seg/clinical"
+    clin_dir.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(
+        [{"Case": 10250, "Lytic": "L1", "Comments/Fractures": "Compression fracture at L1"}]
+    ).to_csv(clin_dir / "clin.csv", index=False)
+
+    valid_arr = np.zeros((32, 32, 20), dtype=np.float32)
+    # 5 SPIDER + 2 Spine-Mets + 3 CC + 4 TCGA = 14 unique patients (even with raw/ deleted)
+    for i in range(1, 6):
+        p = prep_root / f"spider/{i:03d}/{i:03d}_t2_img.nii.gz"
+        m = prep_root / f"spider/{i:03d}/{i:03d}_t2_mask.nii.gz"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        nib.save(nib.Nifti1Image(valid_arr, np.eye(4)), str(p))
+        nib.save(nib.Nifti1Image(valid_arr, np.eye(4)), str(m))
+
+    for pid in ("10250", "10352"):
+        p = prep_root / f"spine_mets_ct_seg/{pid}/CT_s1.nii.gz"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        nib.save(nib.Nifti1Image(valid_arr, np.eye(4)), str(p))
+
+    for pid in ("CC01", "CC02", "CC03"):
+        p = prep_root / f"cc_tumor_heterogeneity/{pid}/MR_s1.nii.gz"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        nib.save(nib.Nifti1Image(valid_arr, np.eye(4)), str(p))
+
+    for pid in ("TCGA01", "TCGA02", "TCGA03", "TCGA04"):
+        p = prep_root / f"tcga_cesc/{pid}/MR_s1.nii.gz"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        nib.save(nib.Nifti1Image(valid_arr, np.eye(4)), str(p))
+
+    with patch("pi_cmgt.preprocessing.pipeline.fetch_spine_mets_clinical"):
+        report = finalize_phase1_from_preprocessed(
+            data_root=data_root,
+            config=cfg,
+            workers=1,
+            run_registration=False,
+            min_bytes=100,
+        )
+
+    assert set(report["per_dataset"].keys()) == {
+        "spider",
+        "spine_mets_ct_seg",
+        "cc_tumor_heterogeneity",
+        "tcga_cesc",
+    }
+    assert report["splits"]["total_patients"] == 14
+    verify_zero_leakage(
+        json.loads((prep_root / "splits/patient_splits.json").read_text(encoding="utf-8"))
+    )

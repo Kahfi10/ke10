@@ -9,6 +9,7 @@ __all__ = [
     "convert_rtstruct_to_nifti",
     "convert_spider_case",
     "fetch_spine_mets_clinical",
+    "finalize_phase1_from_preprocessed",
     "group_cc_longitudinal_studies",
     "inspect_and_clean_preprocessed_manifest",
     "normalize_ct_window",
@@ -21,6 +22,7 @@ from .longitudinal_reg import group_cc_longitudinal_studies
 from .pipeline import (
     build_spine_mets_ground_truth,
     fetch_spine_mets_clinical,
+    finalize_phase1_from_preprocessed,
     inspect_and_clean_preprocessed_manifest,
     run_phase1_preprocessing,
 )

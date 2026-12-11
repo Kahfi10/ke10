@@ -868,3 +868,258 @@ def inspect_and_clean_preprocessed_manifest(
     )
     return report
 
+
+def _scan_preprocessed_images(
+    data_root: Path,
+    config: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Rebuild manifest rows from already-converted NIfTI volumes in preprocessed/."""
+    prep_root = data_root / "preprocessed"
+    datasets_cfg = config.get("datasets", {})
+    rows: list[dict[str, Any]] = []
+
+    for ds_key in ("spider", "spine_mets_ct_seg", "cc_tumor_heterogeneity", "tcga_cesc"):
+        ds_prep = prep_root / ds_key
+        if not ds_prep.exists():
+            continue
+
+        study_date_map: dict[str, str] = {}
+        raw_subdir = datasets_cfg.get(ds_key, {}).get("raw_subdir", f"raw/{ds_key}")
+        meta_csv = data_root / raw_subdir / "series_metadata.csv"
+        if meta_csv.exists():
+            try:
+                mdf = pd.read_csv(meta_csv)
+                if "SeriesInstanceUID" in mdf.columns and "StudyDate" in mdf.columns:
+                    for _, mrow in mdf.iterrows():
+                        study_date_map[str(mrow["SeriesInstanceUID"])] = str(
+                            mrow.get("StudyDate", "")
+                        )
+            except Exception as exc:
+                logger.warning("Could not parse %s: %s", meta_csv, exc)
+
+        for nii_path in sorted(ds_prep.rglob("*.nii.gz")):
+            name = nii_path.name
+            if (
+                name.endswith("_mask.nii.gz")
+                or name.endswith("_reg_to_T0.nii.gz")
+                or name.startswith("SEG_")
+                or name.startswith("RTSTRUCT_")
+            ):
+                continue
+
+            rel_parts = nii_path.relative_to(ds_prep).parts
+            patient_raw = rel_parts[0] if len(rel_parts) >= 2 else "unknown"
+            stem = name[: -len(".nii.gz")]
+
+            if ds_key == "spider":
+                if not name.endswith("_img.nii.gz"):
+                    continue
+                base_stem = stem[: -len("_img")]
+                mask_candidate = nii_path.with_name(f"{base_stem}_mask.nii.gz")
+                rows.append(
+                    {
+                        "patient_id": f"SPIDER_{patient_raw}",
+                        "dataset": "spider",
+                        "modality": "MR",
+                        "series_uid": base_stem,
+                        "study_date": "",
+                        "image_nii_path": str(nii_path),
+                        "mask_nii_path": str(mask_candidate) if mask_candidate.exists() else "",
+                        "status": "converted",
+                    }
+                )
+            else:
+                parts = stem.split("_", 1)
+                modality = parts[0].upper() if len(parts) == 2 else "MR"
+                if modality == "PT":
+                    continue
+                series_uid = parts[1] if len(parts) == 2 else stem
+                rows.append(
+                    {
+                        "patient_id": f"{ds_key.upper()}_{patient_raw}",
+                        "dataset": ds_key,
+                        "modality": modality,
+                        "series_uid": series_uid,
+                        "study_date": study_date_map.get(series_uid, ""),
+                        "image_nii_path": str(nii_path),
+                        "mask_nii_path": "",
+                        "status": "converted",
+                    }
+                )
+    return rows
+
+
+def finalize_phase1_from_preprocessed(
+    data_root: Path,
+    config: dict[str, Any],
+    *,
+    workers: int = 4,
+    run_registration: bool = True,
+    overwrite_masks: bool = False,
+    min_slices: int = 12,
+    min_bytes: int = 262144,
+) -> dict[str, Any]:
+    """Finalize SEG/RTSTRUCT masks, longitudinal registration, clinical labels, and splits from preprocessed/."""
+    data_root = Path(data_root)
+    prep_root = data_root / "preprocessed"
+    prep_root.mkdir(parents=True, exist_ok=True)
+    datasets_cfg = config.get("datasets", {})
+
+    manifest_rows = _scan_preprocessed_images(data_root, config)
+    logger.info("Discovered %d preprocessed 3D NIfTI volumes", len(manifest_rows))
+
+    # Discover remaining SEG / RTSTRUCT files in raw/ and bind them to valid preprocessed NIfTIs
+    overlay_candidates: list[dict[str, Any]] = []
+    for ds_key in ("spine_mets_ct_seg", "cc_tumor_heterogeneity"):
+        raw_dir = data_root / datasets_cfg.get(ds_key, {}).get("raw_subdir", f"raw/{ds_key}")
+        if not raw_dir.exists():
+            continue
+        for root_str, _, files in os.walk(raw_dir):
+            sdir = Path(root_str)
+            dir_name = sdir.name
+            if not (dir_name.startswith("SEG_") or dir_name.startswith("RTSTRUCT_")):
+                continue
+            dcm_files = sorted(sdir.glob("*.dcm"))
+            if not dcm_files:
+                continue
+            parts = dir_name.split("_", 1)
+            modality = parts[0].upper()
+            series_uid = parts[1] if len(parts) == 2 else dir_name
+            rel_parts = sdir.relative_to(raw_dir).parts
+            patient_raw = rel_parts[0] if rel_parts else "unknown"
+            if patient_raw == ds_key and len(rel_parts) > 1:
+                patient_raw = rel_parts[1]
+            overlay_candidates.append(
+                {
+                    "kind": "seg" if modality == "SEG" else "rtstruct",
+                    "dataset": ds_key,
+                    "patient_id": f"{ds_key.upper()}_{patient_raw}",
+                    "raw_patient_id": patient_raw,
+                    "series_uid": series_uid,
+                    "dcm_path": str(dcm_files[0]),
+                    "out_mask": str(
+                        prep_root / ds_key / patient_raw / f"{modality}_{series_uid}_mask.nii.gz"
+                    ),
+                    "overwrite": overwrite_masks,
+                }
+            )
+
+    overlay_tasks = _attach_valid_ref_images(overlay_candidates, manifest_rows)
+
+    def _create_pool(n_workers: int):
+        try:
+            return ProcessPoolExecutor(max_workers=n_workers, max_tasks_per_child=12)
+        except TypeError:
+            return ProcessPoolExecutor(max_workers=n_workers)
+
+    overlay_converted = 0
+    if overlay_tasks:
+        with _create_pool(max(1, workers)) as pool:
+            futs = {pool.submit(_run_single_overlay_task, t): t for t in overlay_tasks}
+            for fut in tqdm(
+                as_completed(futs),
+                total=len(futs),
+                desc="Phase1 Finalize Masks",
+                unit="mask",
+            ):
+                task = futs[fut]
+                try:
+                    fut.result()
+                    overlay_converted += 1
+                except Exception as exc:
+                    logger.warning("Overlay %s skipped/failed: %s", task.get("series_uid"), exc)
+
+    manifest_df = pd.DataFrame(manifest_rows)
+    if not manifest_df.empty:
+        # Attach any SEG / RTSTRUCT mask files existing in preprocessed/ per patient
+        existing_masks_by_patient: dict[str, str] = {}
+        for ds_key in ("spine_mets_ct_seg", "cc_tumor_heterogeneity"):
+            ds_prep = prep_root / ds_key
+            if not ds_prep.exists():
+                continue
+            for mpath in sorted(ds_prep.rglob("*_mask.nii.gz")):
+                rel_parts = mpath.relative_to(ds_prep).parts
+                pat_raw = rel_parts[0] if len(rel_parts) >= 2 else "unknown"
+                pid = f"{ds_key.upper()}_{pat_raw}"
+                existing_masks_by_patient.setdefault(pid, str(mpath))
+
+        for idx, row in manifest_df.iterrows():
+            if not str(row.get("mask_nii_path", "")).strip():
+                pid = str(row["patient_id"])
+                if pid in existing_masks_by_patient:
+                    manifest_df.at[idx, "mask_nii_path"] = existing_masks_by_patient[pid]
+
+        # Longitudinal ordering & parallel deformable registration for CC-Tumor-Heterogeneity
+        cc_mask = manifest_df["dataset"] == "cc_tumor_heterogeneity"
+        if cc_mask.any():
+            cc_ordered = group_cc_longitudinal_studies(manifest_df[cc_mask])
+            manifest_df.loc[cc_mask, "timepoint_index"] = cc_ordered["timepoint_index"].values
+            manifest_df.loc[cc_mask, "timepoint_label"] = cc_ordered["timepoint_label"].values
+
+            if run_registration:
+                reg_tasks: list[dict[str, Any]] = []
+                mr_only = cc_ordered[cc_ordered["modality"].str.upper() == "MR"].copy()
+                for pid, grp in mr_only.groupby("patient_id"):
+                    grp["file_bytes"] = grp["image_nii_path"].map(
+                        lambda p: Path(str(p)).stat().st_size if Path(str(p)).exists() else 0
+                    )
+                    grp = grp[grp["file_bytes"] >= 262144]
+                    if grp.empty:
+                        continue
+                    rep_per_tp = (
+                        grp.sort_values("file_bytes", ascending=False)
+                        .drop_duplicates(subset=["timepoint_index"], keep="first")
+                        .sort_values("timepoint_index")
+                    )
+                    base_rows = rep_per_tp[
+                        rep_per_tp["timepoint_index"] == rep_per_tp["timepoint_index"].min()
+                    ]
+                    if base_rows.empty:
+                        continue
+                    fixed_path = Path(str(base_rows.iloc[0]["image_nii_path"]))
+                    for _, frow in rep_per_tp.iloc[1:].iterrows():
+                        moving_path = Path(str(frow["image_nii_path"]))
+                        warped_path = moving_path.with_name(
+                            moving_path.name.replace(".nii.gz", "_reg_to_T0.nii.gz")
+                        )
+                        reg_tasks.append(
+                            {
+                                "patient_id": str(pid),
+                                "fixed_nii": str(fixed_path),
+                                "moving_nii": str(moving_path),
+                                "warped_nii": str(warped_path),
+                                "overwrite": False,
+                            }
+                        )
+
+                if reg_tasks:
+                    with _create_pool(max(1, workers)) as pool:
+                        futs = {
+                            pool.submit(_run_single_registration_task, t): t
+                            for t in reg_tasks
+                        }
+                        for fut in tqdm(
+                            as_completed(futs),
+                            total=len(futs),
+                            desc="Phase1 Longitudinal Reg",
+                            unit="reg",
+                        ):
+                            t = futs[fut]
+                            try:
+                                fut.result()
+                            except Exception as exc:
+                                logger.warning("Reg failed for %s: %s", t["patient_id"], exc)
+
+    manifest_csv = prep_root / "preprocessed_manifest.csv"
+    manifest_df.to_csv(manifest_csv, index=False)
+
+    report = inspect_and_clean_preprocessed_manifest(
+        data_root=data_root,
+        config=config,
+        min_slices=min_slices,
+        min_bytes=min_bytes,
+        fetch_clinical=True,
+    )
+    report["overlays_processed"] = overlay_converted
+    return report
+

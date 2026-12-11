@@ -82,11 +82,19 @@ def create_patient_level_splits(
     can_stratify_holdout = False
     if strat_labels is not None:
         counts = pd.Series(strat_labels).value_counts()
-        if len(counts) > 1 and int(counts.min()) >= 2:
+        n_classes = len(counts)
+        est_holdout = int(round(len(patients) * holdout_ratio))
+        est_dev = len(patients) - est_holdout
+        if (
+            n_classes > 1
+            and int(counts.min()) >= 2
+            and est_holdout >= n_classes
+            and est_dev >= n_classes
+        ):
             can_stratify_holdout = True
         else:
             logger.warning(
-                "Insufficient per-class samples for stratified hold-out; falling back to random split"
+                "Insufficient per-class or holdout samples for stratified hold-out; falling back to random split"
             )
 
     dev_df, holdout_df = train_test_split(
