@@ -5,11 +5,13 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
 import pandas as pd
+import requests
 from tqdm import tqdm
 
 from pi_cmgt.data.splitting import create_patient_level_splits
@@ -268,6 +270,86 @@ def _attach_valid_ref_images(
     return valid_tasks
 
 
+def fetch_spine_mets_clinical(
+    clinical_dir: Path,
+    clinical_url: str,
+    timeout: int = 60,
+) -> Path:
+    """Download the official TCIA Spine-Mets-CT-SEG clinical spreadsheet if absent."""
+    clinical_dir = Path(clinical_dir)
+    clinical_dir.mkdir(parents=True, exist_ok=True)
+    filename = Path(clinical_url.split("?", 1)[0]).name or "Spine-Mets-CT-SEG_Clinical.xlsx"
+    dest_path = clinical_dir / filename
+    if dest_path.exists() and dest_path.stat().st_size > 0:
+        return dest_path
+
+    resp = requests.get(
+        clinical_url,
+        headers={"User-Agent": "PI-CMGT-Research-Downloader/1.0"},
+        timeout=timeout,
+    )
+    resp.raise_for_status()
+    part_path = dest_path.with_suffix(dest_path.suffix + ".part")
+    part_path.write_bytes(resp.content)
+    part_path.replace(dest_path)
+    return dest_path
+
+
+def _score_official_spine_mets_row(row: pd.Series) -> tuple[int, int, int]:
+    """Derive anti-circularity y_frag, y_instab, and radiographic SINS from TCIA clinical row."""
+    comments = str(row.get("Comments/Fractures", "") or "")
+    lytic = str(row.get("Lytic", "") or "")
+    mixed = str(row.get("Mixed", "") or "")
+    all_lesions = str(row.get("Vertebrae with Lesions", "") or "") + " " + comments
+
+    has_fx = bool(
+        re.search(
+            r"\b(fracture|fx|collapse|collapsed|crush|burst|biconcave|wedge)\b",
+            comments,
+            re.I,
+        )
+    )
+    has_lytic = bool(lytic.strip() and lytic.strip().lower() != "nan")
+    has_mixed = bool(mixed.strip() and mixed.strip().lower() != "nan")
+    has_post = bool(
+        re.search(
+            r"\b(pedicle|pars|facet|lamina|spinous|transverse|posterior|soft tissue mass)\b",
+            comments,
+            re.I,
+        )
+    )
+    has_osteo = bool(re.search(r"osteoporos|replaced by tumor", comments, re.I))
+
+    y_frag = int(has_fx or has_lytic or has_osteo)
+
+    s_lesion = 2 if has_lytic else (1 if has_mixed else 0)
+    s_collapse = (
+        3
+        if re.search(r"burst|crush|collapsed|completely replaced", comments, re.I)
+        else (2 if has_fx else 0)
+    )
+    s_post = (
+        2
+        if (
+            has_post
+            and re.search(r"and|multiple|soft tissue mass|posterior portion", comments, re.I)
+        )
+        else (1 if has_post else 0)
+    )
+    if re.search(r"\b(C7|T1|T11|T12|L1|L5|S1)\b", all_lesions):
+        s_loc = 3
+    elif re.search(r"\b(L2|L3|L4)\b", all_lesions):
+        s_loc = 2
+    elif re.search(r"\b(T[2-9]|T10)\b", all_lesions):
+        s_loc = 1
+    else:
+        s_loc = 0
+
+    sins_rad = int(s_lesion + s_collapse + s_post + s_loc)
+    y_instab = int(sins_rad >= 5 or has_fx or has_post)
+    return y_frag, y_instab, sins_rad
+
+
 def build_spine_mets_ground_truth(
     clinical_dir: Path,
     manifest_df: pd.DataFrame,
@@ -284,6 +366,8 @@ def build_spine_mets_ground_truth(
         out_df["label_fragility"] = pd.NA
     if "label_instability" not in out_df.columns:
         out_df["label_instability"] = pd.NA
+    if "sins_radiographic" not in out_df.columns:
+        out_df["sins_radiographic"] = pd.NA
 
     if not clinical_dir.exists():
         return out_df, {"status": "pending_clinical_metadata", "files_found": 0}
@@ -303,13 +387,19 @@ def build_spine_mets_ground_truth(
         if spath.suffix.lower() == ".csv":
             frames.append(pd.read_csv(spath))
         else:
-            frames.append(pd.read_excel(spath))
+            xl = pd.ExcelFile(spath)
+            sheet = "Spine-Mets-CT-SEG" if "Spine-Mets-CT-SEG" in xl.sheet_names else xl.sheet_names[0]
+            frames.append(xl.parse(sheet))
 
     clin_df = pd.concat(frames, ignore_index=True)
-    cols_lower = {c.lower(): c for c in clin_df.columns}
+    cols_lower = {str(c).strip().lower(): c for c in clin_df.columns}
 
     pid_col = next(
-        (cols_lower[k] for k in ("patient_id", "patientid", "subject_id", "case_id") if k in cols_lower),
+        (
+            cols_lower[k]
+            for k in ("case", "patient_id", "patientid", "subject_id", "case_id")
+            if k in cols_lower
+        ),
         None,
     )
     if pid_col is None:
@@ -320,6 +410,7 @@ def build_spine_mets_ground_truth(
             "columns": list(clin_df.columns),
         }
 
+    is_official_tcia = "comments/fractures" in cols_lower and "lytic" in cols_lower
     frac_col = next(
         (
             cols_lower[k]
@@ -337,49 +428,65 @@ def build_spine_mets_ground_truth(
         None,
     )
 
-    label_rows: dict[str, tuple[int | None, int | None]] = {}
+    label_rows: dict[str, tuple[int | None, int | None, int | None]] = {}
     for _, row in clin_df.iterrows():
-        raw_pid = str(row[pid_col]).strip()
+        raw_val = row[pid_col]
+        if pd.isna(raw_val):
+            continue
+        raw_pid = str(raw_val).strip()
+        if raw_pid.endswith(".0"):
+            raw_pid = raw_pid[:-2]
         prefixed_pid = (
             raw_pid if raw_pid.startswith("SPINE_METS_CT_SEG_") else f"SPINE_METS_CT_SEG_{raw_pid}"
         )
 
-        y_frag: int | None = None
+        if is_official_tcia:
+            y_frag, y_instab, sins_rad = _score_official_spine_mets_row(row)
+            label_rows[prefixed_pid] = (y_frag, y_instab, sins_rad)
+            continue
+
+        y_frag_opt: int | None = None
         if frac_col is not None and pd.notna(row[frac_col]):
             val = str(row[frac_col]).strip().lower()
-            y_frag = 1 if val in {"1", "yes", "true", "fracture", "present", "collapse"} else 0
+            y_frag_opt = 1 if val in {"1", "yes", "true", "fracture", "present", "collapse"} else 0
         elif lesion_col is not None and pd.notna(row[lesion_col]):
             val = str(row[lesion_col]).strip().lower()
-            y_frag = 1 if "lytic" in val else 0
+            y_frag_opt = 1 if "lytic" in val else 0
 
-        y_instab: int | None = None
+        y_instab_opt: int | None = None
+        sins_val: int | None = None
         if sins_col is not None and pd.notna(row[sins_col]):
             try:
                 score = float(row[sins_col])
-                # SINS >= 7 indicates indeterminate/potentially unstable or unstable spine
-                y_instab = 1 if score >= 7.0 else 0
+                sins_val = int(round(score))
+                y_instab_opt = 1 if score >= 7.0 else 0
             except ValueError:
                 val = str(row[sins_col]).strip().lower()
-                y_instab = 1 if val in {"1", "unstable", "indeterminate", "yes", "true"} else 0
+                y_instab_opt = 1 if val in {"1", "unstable", "indeterminate", "yes", "true"} else 0
 
-        label_rows[prefixed_pid] = (y_frag, y_instab)
+        label_rows[prefixed_pid] = (y_frag_opt, y_instab_opt, sins_val)
 
     matched = 0
     for idx, row in out_df.iterrows():
         pid = str(row["patient_id"])
         if pid in label_rows:
-            yf, yi = label_rows[pid]
+            yf, yi, sr = label_rows[pid]
             if yf is not None:
                 out_df.at[idx, "label_fragility"] = yf
             if yi is not None:
                 out_df.at[idx, "label_instability"] = yi
+            if sr is not None:
+                out_df.at[idx, "sins_radiographic"] = sr
             matched += 1
 
+    spine_rows = out_df[out_df["dataset"] == "spine_mets_ct_seg"] if "dataset" in out_df.columns else out_df
     return out_df, {
         "status": "parsed",
         "files_found": len(spreadsheets),
         "patients_in_clinical": len(label_rows),
         "manifest_rows_matched": matched,
+        "y_frag_positive_rows": int((spine_rows["label_fragility"] == 1).sum()) if not spine_rows.empty else 0,
+        "y_instab_positive_rows": int((spine_rows["label_instability"] == 1).sum()) if not spine_rows.empty else 0,
     }
 
 
@@ -552,9 +659,13 @@ def run_phase1_preprocessing(
                 )
 
     # Parse clinical ground-truth (Feature-Target Isolation)
-    spine_clin_dir = data_root / datasets_cfg.get("spine_mets_ct_seg", {}).get(
-        "raw_subdir", "raw/spine_mets_ct_seg"
-    ) / "clinical"
+    spine_cfg = datasets_cfg.get("spine_mets_ct_seg", {})
+    spine_clin_dir = data_root / spine_cfg.get("raw_subdir", "raw/spine_mets_ct_seg") / "clinical"
+    if spine_cfg.get("clinical_url"):
+        try:
+            fetch_spine_mets_clinical(spine_clin_dir, str(spine_cfg["clinical_url"]))
+        except Exception as exc:
+            logger.warning("Could not fetch Spine-Mets-CT-SEG clinical Excel: %s", exc)
     manifest_df, gt_info = build_spine_mets_ground_truth(spine_clin_dir, manifest_df)
 
     manifest_csv = prep_root / "preprocessed_manifest.csv"
@@ -600,3 +711,124 @@ def run_phase1_preprocessing(
         json.dumps(summary, indent=2), encoding="utf-8"
     )
     return summary
+
+
+def _read_nifti_shape_fast(nii_path: Path) -> tuple[int, int, int] | None:
+    try:
+        import nibabel as nib  # type: ignore[import-not-found]
+    except ImportError:
+        return None
+    try:
+        shape = nib.load(str(nii_path)).shape
+        if len(shape) >= 3:
+            return (int(shape[0]), int(shape[1]), int(shape[2]))
+    except Exception:
+        return None
+    return None
+
+
+def inspect_and_clean_preprocessed_manifest(
+    data_root: Path,
+    config: dict[str, Any],
+    *,
+    min_slices: int = 12,
+    min_bytes: int = 262144,
+    fetch_clinical: bool = True,
+) -> dict[str, Any]:
+    """Inspect preprocessed NIfTIs, filter out thin scout/localizer series, attach clinical labels, and refresh splits."""
+    data_root = Path(data_root)
+    prep_root = data_root / "preprocessed"
+    manifest_csv = prep_root / "preprocessed_manifest.csv"
+    if not manifest_csv.exists():
+        raise FileNotFoundError(f"Preprocessed manifest not found: {manifest_csv}")
+
+    df = pd.read_csv(manifest_csv)
+    datasets_cfg = config.get("datasets", {})
+    spine_cfg = datasets_cfg.get("spine_mets_ct_seg", {})
+    spine_clin_dir = data_root / spine_cfg.get("raw_subdir", "raw/spine_mets_ct_seg") / "clinical"
+
+    if fetch_clinical and spine_cfg.get("clinical_url"):
+        fetch_spine_mets_clinical(spine_clin_dir, str(spine_cfg["clinical_url"]))
+
+    df, gt_info = build_spine_mets_ground_truth(spine_clin_dir, df)
+
+    shapes: list[str] = []
+    min_dims: list[int] = []
+    file_sizes: list[int] = []
+    valid_flags: list[bool] = []
+
+    for _, row in df.iterrows():
+        img_p = Path(str(row.get("image_nii_path", "")))
+        exists = img_p.exists() and img_p.is_file()
+        sz = int(img_p.stat().st_size) if exists else 0
+        shape = _read_nifti_shape_fast(img_p) if exists else None
+        min_dim = min(shape) if shape else 0
+        # Keep volumes with sufficient size; if shape was read, enforce min_slices along shortest axis
+        is_valid = bool(exists and sz >= min_bytes and (shape is None or min_dim >= min_slices))
+        shapes.append("x".join(str(x) for x in shape) if shape else "")
+        min_dims.append(min_dim)
+        file_sizes.append(sz)
+        valid_flags.append(is_valid)
+
+    df["nifti_shape"] = shapes
+    df["min_dim_vox"] = min_dims
+    df["file_bytes"] = file_sizes
+    df["is_valid_3d"] = valid_flags
+
+    df.to_csv(manifest_csv, index=False)
+    clean_df = df[df["is_valid_3d"]].copy().reset_index(drop=True)
+    clean_csv = prep_root / "preprocessed_manifest_clean.csv"
+    clean_df.to_csv(clean_csv, index=False)
+
+    split_cfg = config.get("splitting", {})
+    seed = int(split_cfg.get("seed", 42))
+    holdout_ratio = float(split_cfg.get("holdout_ratio", 0.2))
+    n_folds = int(split_cfg.get("n_folds", 5))
+
+    splits_summary: dict[str, Any] = {}
+    if not clean_df.empty and clean_df["patient_id"].nunique() >= n_folds + 1:
+        split_df, splits_dict = create_patient_level_splits(
+            clean_df,
+            patient_col="patient_id",
+            stratify_col="dataset",
+            holdout_ratio=holdout_ratio,
+            n_folds=n_folds,
+            seed=seed,
+        )
+        splits_dir = prep_root / "splits"
+        splits_dir.mkdir(parents=True, exist_ok=True)
+        split_df.to_csv(splits_dir / "patient_splits.csv", index=False)
+        (splits_dir / "patient_splits.json").write_text(
+            json.dumps(splits_dict, indent=2), encoding="utf-8"
+        )
+        splits_summary = {
+            "total_patients": len(splits_dict["all_patients"]),
+            "holdout_patients": len(splits_dict["holdout_patients"]),
+            "n_folds": n_folds,
+        }
+
+    per_dataset = {}
+    for ds_name, grp in df.groupby("dataset"):
+        per_dataset[str(ds_name)] = {
+            "total_series": int(len(grp)),
+            "valid_3d_series": int(grp["is_valid_3d"].sum()),
+            "filtered_out_localizers": int((~grp["is_valid_3d"]).sum()),
+            "unique_patients_valid": int(grp.loc[grp["is_valid_3d"], "patient_id"].nunique()),
+            "with_mask": int((grp["mask_nii_path"].fillna("").astype(str).str.len() > 0).sum()),
+        }
+
+    report = {
+        "manifest_csv": str(manifest_csv),
+        "clean_manifest_csv": str(clean_csv),
+        "total_rows": int(len(df)),
+        "valid_3d_rows": int(len(clean_df)),
+        "filtered_out_rows": int(len(df) - len(clean_df)),
+        "per_dataset": per_dataset,
+        "ground_truth": gt_info,
+        "splits": splits_summary,
+    }
+    (prep_root / "phase1_inspection_summary.json").write_text(
+        json.dumps(report, indent=2), encoding="utf-8"
+    )
+    return report
+

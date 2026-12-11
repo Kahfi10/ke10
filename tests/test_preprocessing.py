@@ -164,3 +164,113 @@ def test_run_phase1_preprocessing_pipeline_and_entrypoint(tmp_path: Path) -> Non
     ) as mock_cli:
         assert job_mod.run() == 0
     mock_cli.assert_called_once_with(["--dataset", "all", "--workers", "16"])
+
+
+def test_official_tcia_clinical_scoring_and_manifest_inspection(tmp_path: Path) -> None:
+    import nibabel as nib
+
+    from pi_cmgt.preprocessing.pipeline import inspect_and_clean_preprocessed_manifest
+
+    cfg = load_dataset_config()
+    data_root = tmp_path / "data"
+    prep_root = data_root / "preprocessed"
+    clin_dir = data_root / "raw/spine_mets_ct_seg/clinical"
+    prep_root.mkdir(parents=True, exist_ok=True)
+    clin_dir.mkdir(parents=True, exist_ok=True)
+
+    # Create official TCIA-style clinical CSV
+    pd.DataFrame(
+        [
+            {
+                "Case": 10250,
+                "Vertebrae with Lesions": "Mixed lesion: T2",
+                "Blastic": None,
+                "Lytic": None,
+                "Mixed": "T2",
+                "Comments/Fractures": "Soft tissue mass at T2",
+            },
+            {
+                "Case": 10352,
+                "Vertebrae with Lesions": "No lesions observed",
+                "Blastic": None,
+                "Lytic": None,
+                "Mixed": None,
+                "Comments/Fractures": None,
+            },
+            {
+                "Case": 13055,
+                "Vertebrae with Lesions": "Lytic: L3",
+                "Blastic": None,
+                "Lytic": "L3",
+                "Mixed": None,
+                "Comments/Fractures": "Compression fracture at L3. L3 burst fx.",
+            },
+        ]
+    ).to_csv(clin_dir / "official_clinical.csv", index=False)
+
+    # Build 12 valid 3D NIfTI volumes + 1 thin localizer NIfTI (only 3 slices)
+    rows = []
+    valid_arr = np.zeros((32, 32, 20), dtype=np.float32)
+    thin_arr = np.zeros((32, 32, 3), dtype=np.float32)
+
+    specs = [
+        ("SPINE_METS_CT_SEG_10250", "spine_mets_ct_seg", valid_arr),
+        ("SPINE_METS_CT_SEG_10352", "spine_mets_ct_seg", valid_arr),
+        ("SPINE_METS_CT_SEG_13055", "spine_mets_ct_seg", valid_arr),
+    ] + [(f"SPIDER_{i:03d}", "spider", valid_arr) for i in range(1, 10)]
+
+    for pid, ds, arr in specs:
+        nii_p = prep_root / ds / f"{pid}.nii.gz"
+        nii_p.parent.mkdir(parents=True, exist_ok=True)
+        nib.save(nib.Nifti1Image(arr, np.eye(4)), str(nii_p))
+        rows.append(
+            {
+                "patient_id": pid,
+                "dataset": ds,
+                "modality": "CT" if ds == "spine_mets_ct_seg" else "MR",
+                "series_uid": f"{pid}_s1",
+                "study_date": "",
+                "image_nii_path": str(nii_p),
+                "mask_nii_path": "",
+                "status": "converted",
+            }
+        )
+
+    # Add a thin localizer for SPIDER_001
+    loc_p = prep_root / "spider" / "SPIDER_001_scout.nii.gz"
+    nib.save(nib.Nifti1Image(thin_arr, np.eye(4)), str(loc_p))
+    rows.append(
+        {
+            "patient_id": "SPIDER_001",
+            "dataset": "spider",
+            "modality": "MR",
+            "series_uid": "SPIDER_001_scout",
+            "study_date": "",
+            "image_nii_path": str(loc_p),
+            "mask_nii_path": "",
+            "status": "converted",
+        }
+    )
+
+    pd.DataFrame(rows).to_csv(prep_root / "preprocessed_manifest.csv", index=False)
+
+    report = inspect_and_clean_preprocessed_manifest(
+        data_root=data_root,
+        config=cfg,
+        min_slices=12,
+        min_bytes=100,
+        fetch_clinical=False,
+    )
+    assert report["valid_3d_rows"] == 12
+    assert report["filtered_out_rows"] == 1
+
+    clean_df = pd.read_csv(report["clean_manifest_csv"])
+    r_13055 = clean_df[clean_df["patient_id"] == "SPINE_METS_CT_SEG_13055"].iloc[0]
+    r_10352 = clean_df[clean_df["patient_id"] == "SPINE_METS_CT_SEG_10352"].iloc[0]
+    assert int(r_13055["label_fragility"]) == 1
+    assert int(r_13055["label_instability"]) == 1
+    assert int(r_10352["label_fragility"]) == 0
+    assert int(r_10352["label_instability"]) == 0
+    verify_zero_leakage(
+        json.loads((prep_root / "splits/patient_splits.json").read_text(encoding="utf-8"))
+    )

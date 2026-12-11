@@ -15,6 +15,7 @@ datasets:
     name: "Spine-Mets-CT-SEG"
     source: "tcia"
     collection: "Spine-Mets-CT-SEG"
+    clinical_url: "https://www.cancerimagingarchive.net/wp-content/uploads/Spine-Mets-CT-SEG_Clinical.xlsx"
     modality: "CT"
     format: "dicom"
     expected_patients: 55
