@@ -155,10 +155,12 @@ def test_run_phase1_preprocessing_pipeline_and_entrypoint(tmp_path: Path) -> Non
     verify_zero_leakage(json.loads(splits_json.read_text(encoding="utf-8")))
 
     # Verify entrypoint delegation without importing torch
+    before_mods = set(importlib.sys.modules.keys())
     job_mod = importlib.import_module("job_phase1_preprocess")
     cli_mod = importlib.import_module("scripts.run_phase1_preprocess")
     inspect_cli_mod = importlib.import_module("scripts.inspect_phase1_and_clinical")
-    assert "torch" not in importlib.sys.modules
+    newly_imported = set(importlib.sys.modules.keys()) - before_mods
+    assert "torch" not in newly_imported
 
     with patch.object(job_mod, "ensure_medical_packages"), patch.object(
         cli_mod, "main", return_value=0

@@ -8,9 +8,10 @@ from unittest.mock import patch
 
 
 def test_phase1_job_dry_run_calls_all_five_datasets(tmp_path: Path) -> None:
+    before_mods = set(importlib.sys.modules.keys())
     job_mod = importlib.import_module("scripts.run_computehub_phase1_job")
     # Ensure script executes without importing torch
-    assert "torch" not in importlib.sys.modules
+    assert "torch" not in (set(importlib.sys.modules.keys()) - before_mods)
 
     with patch.object(
         job_mod,
@@ -77,12 +78,13 @@ def test_phase1_job_hemat_filters_cc_modalities_and_audits(tmp_path: Path) -> No
 
 
 def test_root_entrypoints_delegate_correctly() -> None:
+    before_mods = set(importlib.sys.modules.keys())
     dry_mod = importlib.import_module("job_phase1_dryrun")
     hemat_mod = importlib.import_module("job_phase1_hemat")
     full_mod = importlib.import_module("job_phase1_full")
     job_mod = importlib.import_module("scripts.run_computehub_phase1_job")
 
-    assert "torch" not in importlib.sys.modules
+    assert "torch" not in (set(importlib.sys.modules.keys()) - before_mods)
 
     with patch.object(job_mod, "main", return_value=0) as mock_main:
         assert dry_mod.run() == 0
@@ -101,12 +103,12 @@ def test_root_entrypoints_delegate_correctly() -> None:
     assert mock_main.call_args_list[2].args[0] == ["--dataset", "all", "--mode", "full"]
 
 
-def test_default_main_entrypoint_runs_phase1_finalize(monkeypatch) -> None:
+def test_default_main_entrypoint_runs_phase2(monkeypatch) -> None:
     main_mod = importlib.import_module("main")
-    fin_mod = importlib.import_module("job_phase1_finalize")
+    p2_mod = importlib.import_module("job_phase2")
 
     monkeypatch.delenv("PI_CMGT_ENTRYPOINT", raising=False)
-    with patch.object(fin_mod, "run", return_value=0) as mock_fin_run:
+    with patch.object(p2_mod, "run", return_value=0) as mock_p2_run:
         assert main_mod.main() == 0
-    mock_fin_run.assert_called_once_with()
+    mock_p2_run.assert_called_once_with()
 

@@ -16,10 +16,14 @@ Rencana metodologi lengkap tersedia di [`rencana_kerja_riset_q1_pi_cmgt.md`](ren
 ├── job_phase1_hemat.py                # Entrypoint ComputeHub (Submit Job): unduh + audit mode hemat (~50 GB)
 ├── job_phase1_full.py                 # Entrypoint ComputeHub (Submit Job): unduh + audit mode penuh (~65 GB)
 ├── job_phase1_preprocess.py           # Entrypoint ComputeHub (Submit Job): konversi NIfTI 1mm RAS, N4, reg, & split
+├── job_phase1_finalize.py             # Entrypoint ComputeHub (Submit Job): finalisasi Fase 1 dari preprocessed/
+├── job_phase2.py                      # Entrypoint ComputeHub (Submit Job): Fase 2 (TotalSegmentator + 3D SwinUNETR + Radiomics)
+├── main.py                            # Default GitHub entrypoint (mengarah ke job_phase2)
 ├── scripts/
 │   ├── setup_computehub.sh            # Setup library tambahan di ComputeHub UNISMUH (tanpa .venv)
 │   ├── run_computehub_phase1_job.py   # Job Batch Fase 1 (CPU-only, 0 menit kuota GPU, aman saat laptop mati)
 │   ├── run_phase1_preprocess.py       # CLI Preprocessing Fase 1 (NIfTI 1mm RAS, N4, registrasi, split)
+│   ├── run_phase2.py                  # CLI Fase 2 (TotalSegmentator + 3D SwinUNETR + IBSI Radiomics)
 │   ├── download_datasets.py           # CLI unduh otomatis (Zenodo, TCIA NBIA REST API, OpenKBP)
 │   ├── audit_datasets.py              # CLI audit integritas file & ringkasan JSON/Markdown
 │   └── create_patient_splits.py       # CLI pembuat hold-out + 5-fold CV anti-data-leakage
@@ -93,7 +97,17 @@ Setelah semua 5 dataset lolos audit (`present`), jalankan **Entrypoint `job_phas
 python3 scripts/run_phase1_preprocess.py --dataset all --workers 16
 ```
 
-Keluaran tersimpan di `<data_root>/preprocessed/` (`preprocessed_manifest.csv`, `phase1_preprocessing_summary.json`, serta `splits/patient_splits.csv` & `splits/patient_splits.json`).
+Keluaran tersimpan di `<data_root>/preprocessed/` (`preprocessed_manifest.csv`, `preprocessed_manifest_clean.csv`, serta `splits/patient_splits.csv` & `splits/patient_splits.json`).
+
+### 6. Fase 2: Segmentasi 3D, Pelengkapan Sakrum, & *IBSI Bone Radiomics*
+
+Jalankan **Entrypoint `job_phase2.py`** (atau tab **GitHub** yang otomatis menjalankan `main.py`, Versi Python `3.11`, GPU L40S dengan proteksi BF16 & plafon VRAM 10 GB):
+
+```bash
+python3 scripts/run_phase2.py --stage all --arch swinunetr --epochs 25 --workers 4
+```
+
+Keluaran tersimpan di `<data_root>/outputs/phase2/` (`table2_segmentation_summary.csv`, `table2_segmentation_summary.md`, dan `radiomics/radiomics_fold_{0..4}_{train,val,holdout}.csv`).
 
 ---
 

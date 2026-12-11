@@ -1,8 +1,8 @@
 """Default UNISMUH ComputeHub repository entrypoint (`python main.py`).
 
-Defaults to Phase 1 preprocessing (CPU-only, 0 min GPU quota). Override target
-module via environment variable PI_CMGT_ENTRYPOINT if needed (e.g.,
-'job_phase1_dryrun', 'job_phase1_hemat', 'job_phase1_full', 'job_phase1_preprocess').
+Defaults to Phase 2 end-to-end pipeline (TotalSegmentator + 5-fold 3D SwinUNETR +
+IBSI Bone Radiomics). Override target module via PI_CMGT_ENTRYPOINT if needed
+(e.g., 'job_phase1_finalize', 'job_phase2').
 """
 
 from __future__ import annotations
@@ -20,7 +20,7 @@ for path_str in (str(REPO_ROOT), str(SRC_DIR)):
 
 
 def main() -> int:
-    target_name = os.environ.get("PI_CMGT_ENTRYPOINT", "job_phase1_finalize").strip()
+    target_name = os.environ.get("PI_CMGT_ENTRYPOINT", "job_phase2").strip()
     mod = importlib.import_module(target_name)
     return int(mod.run())
 
