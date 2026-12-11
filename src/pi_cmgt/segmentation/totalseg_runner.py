@@ -121,17 +121,23 @@ def _run_totalseg_api(
     fast: bool,
     device: str = "gpu",
 ) -> None:
+    import inspect
     from totalsegmentator.python_api import totalsegmentator  # type: ignore[import-not-found]
 
-    totalsegmentator(
-        str(input_nii),
-        str(output_dir),
-        task=task,
-        roi_subset=roi_subset,
-        fast=fast,
-        device=device,
-        quiet=True,
-    )
+    sig = inspect.signature(totalsegmentator)
+    kwargs: dict[str, Any] = {
+        "task": task,
+        "roi_subset": roi_subset,
+        "fast": fast,
+        "device": device,
+        "quiet": True,
+    }
+    if "nr_thr_resamp" in sig.parameters:
+        kwargs["nr_thr_resamp"] = 2
+    if "nr_thr_saving" in sig.parameters:
+        kwargs["nr_thr_saving"] = 2
+
+    totalsegmentator(str(input_nii), str(output_dir), **kwargs)
 
 
 def run_totalsegmentator_completion(

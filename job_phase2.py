@@ -81,7 +81,17 @@ def run() -> int:
     from scripts import run_phase2
 
     exit_code = run_phase2.main(
-        ["--stage", "all", "--arch", "swinunetr", "--epochs", "25", "--workers", "4"]
+        [
+            "--stage",
+            "all",
+            "--arch",
+            "swinunetr",
+            "--epochs",
+            "25",
+            "--fast-totalseg",
+            "--workers",
+            "4",
+        ]
     )
     print(
         "Selesai Fase 2! Hasil Table 2 (DSC/NSD/HD95), checkpoints, dan fitur radiomics tersimpan di /persist/pi_cmgt_data/outputs/phase2/."

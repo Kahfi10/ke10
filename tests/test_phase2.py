@@ -283,7 +283,17 @@ def test_phase2_cli_and_entrypoint_delegation(tmp_path: Path) -> None:
     ) as mock_cli:
         assert job_mod.run() == 0
     mock_cli.assert_called_once_with(
-        ["--stage", "all", "--arch", "swinunetr", "--epochs", "25", "--workers", "4"]
+        [
+            "--stage",
+            "all",
+            "--arch",
+            "swinunetr",
+            "--epochs",
+            "25",
+            "--fast-totalseg",
+            "--workers",
+            "4",
+        ]
     )
 
     with patch.object(cli_mod, "require_cuda", return_value="cuda"), patch.object(
