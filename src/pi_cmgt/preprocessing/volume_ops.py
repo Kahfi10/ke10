@@ -308,25 +308,24 @@ def convert_dicom_seg_to_nifti(
         label_map[int(desc.SegmentNumber)] = str(desc.SegmentLabel)
 
     frame_uids = seg.get_source_image_uids() if hasattr(seg, "get_source_image_uids") else []
-    sop_to_z: dict[str, int] = {}
-    if hasattr(seg, "PerFrameFunctionalGroupsSequence"):
-        for idx, fg in enumerate(seg.PerFrameFunctionalGroupsSequence):
-            deriv = getattr(fg, "DerivationImageSequence", None)
-            if deriv and deriv[0].SourceImageSequence:
-                uid = str(deriv[0].SourceImageSequence[0].ReferencedSOPInstanceUID)
-                sop_to_z.setdefault(uid, idx)
+    source_uids = [u[2] for u in frame_uids] if frame_uids else []
 
-    # Extract pixel array per segment using highdicom helper aligned by reference orientation
-    seg_array = seg.get_pixels_by_source_instance(
-        source_sop_instance_uids=[u[2] for u in frame_uids] if frame_uids else [],
-        segment_numbers=segment_numbers,
-        ignore_spatial_locations=True,
-    )
-    # seg_array shape: (N_frames, Rows, Cols, N_segments)
-    combined = np.zeros(seg_array.shape[:3], dtype=np.uint16)
-    for idx, seg_num in enumerate(segment_numbers):
-        mask_slice = seg_array[..., idx] > 0
-        combined[mask_slice] = np.uint16(seg_num)
+    # Decode one segment at a time to avoid allocating a multi-GB 4D array for 25+ vertebrae
+    combined: np.ndarray | None = None
+    for seg_num in segment_numbers:
+        seg_slice = seg.get_pixels_by_source_instance(
+            source_sop_instance_uids=source_uids,
+            segment_numbers=[seg_num],
+            ignore_spatial_locations=True,
+        )
+        mask_3d = seg_slice[..., 0] > 0
+        if combined is None:
+            combined = np.zeros(mask_3d.shape, dtype=np.uint16)
+        combined[mask_3d] = np.uint16(seg_num)
+        del seg_slice, mask_3d
+
+    if combined is None:
+        raise ValueError(f"No segments decoded from DICOM-SEG: {seg_dcm_path}")
 
     seg_sitk = sitk.GetImageFromArray(combined)
     # Resample onto the standardized reference grid using nearest-neighbor
@@ -387,9 +386,6 @@ def convert_rtstruct_to_nifti(
         for roi in ds.StructureSetROISequence:
             roi_names[int(roi.ROINumber)] = str(roi.ROIName)
 
-    grid_x, grid_y = np.meshgrid(np.arange(ref_size[0]), np.arange(ref_size[1]))
-    points_xy = np.column_stack([grid_x.ravel(), grid_y.ravel()])
-
     if hasattr(ds, "ROIContourSequence"):
         for idx, contour_item in enumerate(ds.ROIContourSequence, start=1):
             roi_num = int(getattr(contour_item, "ReferencedROINumber", idx))
@@ -399,16 +395,28 @@ def convert_rtstruct_to_nifti(
                 raw = np.asarray(contour.ContourData, dtype=np.float64).reshape(-1, 3)
                 if len(raw) < 3:
                     continue
-                # Convert physical LPS coordinates (DICOM) -> LPS/RAS index in ref_img
                 indices = np.array(
                     [ref_img.TransformPhysicalPointToContinuousIndex(pt.tolist()) for pt in raw]
                 )
                 z_idx = int(np.round(np.mean(indices[:, 2])))
                 if z_idx < 0 or z_idx >= ref_size[2]:
                     continue
+                x_min = max(0, int(np.floor(np.min(indices[:, 0]))))
+                x_max = min(ref_size[0] - 1, int(np.ceil(np.max(indices[:, 0]))))
+                y_min = max(0, int(np.floor(np.min(indices[:, 1]))))
+                y_max = min(ref_size[1] - 1, int(np.ceil(np.max(indices[:, 1]))))
+                if x_max < x_min or y_max < y_min:
+                    continue
+
+                gx, gy = np.meshgrid(
+                    np.arange(x_min, x_max + 1), np.arange(y_min, y_max + 1)
+                )
+                bbox_pts = np.column_stack([gx.ravel(), gy.ravel()])
                 poly = MplPath(indices[:, :2])
-                inside = poly.contains_points(points_xy).reshape(ref_size[1], ref_size[0])
-                mask_arr[z_idx, inside] = np.uint16(roi_num)
+                inside = poly.contains_points(bbox_pts).reshape(
+                    y_max - y_min + 1, x_max - x_min + 1
+                )
+                mask_arr[z_idx, y_min : y_max + 1, x_min : x_max + 1][inside] = np.uint16(roi_num)
 
     mask_sitk = sitk.GetImageFromArray(mask_arr)
     mask_sitk.CopyInformation(ref_img)

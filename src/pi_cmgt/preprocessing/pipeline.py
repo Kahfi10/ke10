@@ -213,6 +213,12 @@ def _run_single_image_task(task: dict[str, Any]) -> dict[str, Any]:
 
 
 def _run_single_overlay_task(task: dict[str, Any]) -> dict[str, Any]:
+    logger.info(
+        "Converting %s mask %s -> %s",
+        task["kind"],
+        str(task.get("series_uid", ""))[-12:],
+        Path(str(task["out_mask"])).name,
+    )
     if task["kind"] == "seg":
         return convert_dicom_seg_to_nifti(
             seg_dcm_path=Path(task["dcm_path"]),
@@ -1005,29 +1011,62 @@ def finalize_phase1_from_preprocessed(
             )
 
     overlay_tasks = _attach_valid_ref_images(overlay_candidates, manifest_rows)
+    # Filter out masks already created on disk before spawning workers
+    pending_overlays = [
+        t
+        for t in overlay_tasks
+        if t.get("overwrite") or not Path(str(t["out_mask"])).exists()
+    ]
+    logger.info(
+        "Overlay masks: %d total, %d already exist, %d pending",
+        len(overlay_tasks),
+        len(overlay_tasks) - len(pending_overlays),
+        len(pending_overlays),
+    )
 
     def _create_pool(n_workers: int):
         try:
-            return ProcessPoolExecutor(max_workers=n_workers, max_tasks_per_child=12)
+            return ProcessPoolExecutor(max_workers=n_workers, max_tasks_per_child=6)
         except TypeError:
             return ProcessPoolExecutor(max_workers=n_workers)
 
     overlay_converted = 0
-    if overlay_tasks:
-        with _create_pool(max(1, workers)) as pool:
-            futs = {pool.submit(_run_single_overlay_task, t): t for t in overlay_tasks}
-            for fut in tqdm(
-                as_completed(futs),
-                total=len(futs),
-                desc="Phase1 Finalize Masks",
-                unit="mask",
-            ):
-                task = futs[fut]
+    if pending_overlays:
+        mask_workers = min(2, max(1, workers))
+        batch_size = 10
+        with tqdm(total=len(pending_overlays), desc="Phase1 Finalize Masks", unit="mask") as pbar:
+            for start in range(0, len(pending_overlays), batch_size):
+                chunk = pending_overlays[start : start + batch_size]
+                done_uids: set[str] = set()
                 try:
-                    fut.result()
-                    overlay_converted += 1
-                except Exception as exc:
-                    logger.warning("Overlay %s skipped/failed: %s", task.get("series_uid"), exc)
+                    with _create_pool(mask_workers) as pool:
+                        futs = {pool.submit(_run_single_overlay_task, t): t for t in chunk}
+                        for fut in as_completed(futs):
+                            task = futs[fut]
+                            uid = str(task.get("series_uid"))
+                            try:
+                                fut.result()
+                                overlay_converted += 1
+                            except Exception as exc:
+                                logger.warning("Overlay %s skipped/failed: %s", uid, exc)
+                            done_uids.add(uid)
+                            pbar.update(1)
+                except Exception as pool_exc:
+                    logger.warning(
+                        "Mask pool interrupted (%s); recovering remaining masks sequentially",
+                        pool_exc,
+                    )
+                    for task in chunk:
+                        uid = str(task.get("series_uid"))
+                        if uid in done_uids:
+                            continue
+                        try:
+                            with _create_pool(1) as solo:
+                                solo.submit(_run_single_overlay_task, task).result()
+                            overlay_converted += 1
+                        except Exception as exc:
+                            logger.warning("Overlay %s failed on recovery: %s", uid, exc)
+                        pbar.update(1)
 
     manifest_df = pd.DataFrame(manifest_rows)
     if not manifest_df.empty:
