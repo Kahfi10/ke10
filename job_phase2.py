@@ -17,6 +17,8 @@ from pathlib import Path
 
 os.environ.setdefault("PYTHONUNBUFFERED", "1")
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+os.environ.setdefault("USER", "computehub")
+os.environ.setdefault("LOGNAME", "computehub")
 
 REPO_ROOT = Path(__file__).resolve().parent
 SRC_DIR = REPO_ROOT / "src"
@@ -87,7 +89,7 @@ def run() -> int:
             "--arch",
             "swinunetr",
             "--epochs",
-            "25",
+            "15",
             "--fast-totalseg",
             "--workers",
             "4",

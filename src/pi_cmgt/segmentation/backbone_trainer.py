@@ -5,8 +5,12 @@ from __future__ import annotations
 import inspect
 import json
 import logging
+import os
 from pathlib import Path
 from typing import Any
+
+os.environ.setdefault("USER", "computehub")
+os.environ.setdefault("LOGNAME", "computehub")
 
 import nibabel as nib
 import numpy as np
@@ -96,7 +100,7 @@ def _build_monai_transforms(patch_size: tuple[int, int, int], *, is_train: bool)
                     spatial_size=patch_size,
                     pos=2,
                     neg=1,
-                    num_samples=2,
+                    num_samples=3,
                     image_key="image",
                     image_threshold=0,
                     allow_smaller=True,
@@ -221,6 +225,10 @@ def train_and_evaluate_segmentation(
 
     device = require_cuda(allow_cpu=allow_cpu)
     use_amp = device == "cuda"
+    try:
+        torch.multiprocessing.set_sharing_strategy("file_system")
+    except RuntimeError:
+        pass
 
     data_root = Path(data_root)
     prep_root = data_root / "preprocessed"
@@ -237,8 +245,10 @@ def train_and_evaluate_segmentation(
             lambda p: bool(p) and Path(p).exists()
         )
     ].copy()
-    # Train/evaluate segmentation on expert-annotated spine cohorts (SPIDER + Spine-Mets-CT-SEG)
-    # and include harmonized pelvic MRIs where TotalSegmentator masks succeeded
+    # Train & evaluate Table 2 strictly on expert-annotated spine cohorts (SPIDER + Spine-Mets-CT-SEG)
+    expert_df = harm_df[harm_df["dataset"].isin(["spider", "spine_mets_ct_seg"])].copy()
+    if not expert_df.empty:
+        harm_df = expert_df
     if harm_df.empty:
         raise ValueError("No valid harmonized canonical masks found for segmentation training.")
 
@@ -311,7 +321,9 @@ def train_and_evaluate_segmentation(
 
         train_ds = Dataset(data=train_records, transform=train_tf)
         val_ds = Dataset(data=val_records, transform=eval_tf)
-        train_loader = DataLoader(train_ds, batch_size=1, shuffle=True, num_workers=2)
+        train_loader = DataLoader(
+            train_ds, batch_size=1, shuffle=True, num_workers=2, persistent_workers=True
+        )
         val_loader = DataLoader(val_ds, batch_size=1, shuffle=False, num_workers=1)
 
         writer = tb_writer_cls(log_dir=str(persist_runs / f"seg_{arch}_fold_{fold_id}")) if tb_writer_cls else None
@@ -340,6 +352,10 @@ def train_and_evaluate_segmentation(
                 steps += 1
             scheduler.step()
             avg_loss = epoch_loss / max(1, steps)
+            print(
+                f"[Fold {fold_id}] Epoch {epoch}/{max_epochs} | train_loss={avg_loss:.4f}",
+                flush=True,
+            )
             if writer:
                 writer.add_scalar("train/loss", avg_loss, epoch)
 

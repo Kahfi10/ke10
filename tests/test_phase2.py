@@ -289,7 +289,7 @@ def test_phase2_cli_and_entrypoint_delegation(tmp_path: Path) -> None:
             "--arch",
             "swinunetr",
             "--epochs",
-            "25",
+            "15",
             "--fast-totalseg",
             "--workers",
             "4",
