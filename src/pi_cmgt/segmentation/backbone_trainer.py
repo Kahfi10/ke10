@@ -42,7 +42,7 @@ def build_segmentation_model(
     *,
     in_channels: int = 1,
     out_channels: int = 4,
-    patch_size: tuple[int, int, int] = (96, 96, 96),
+    patch_size: tuple[int, int, int] = (64, 64, 64),
 ) -> Any:
     """Instantiate a VRAM-efficient 3D MONAI segmentation network."""
     from monai.networks.nets import SegResNet, SwinUNETR  # type: ignore[import-not-found]
@@ -100,7 +100,7 @@ def _build_monai_transforms(patch_size: tuple[int, int, int], *, is_train: bool)
                     spatial_size=patch_size,
                     pos=2,
                     neg=1,
-                    num_samples=3,
+                    num_samples=1,
                     image_key="image",
                     image_threshold=0,
                     allow_smaller=True,
@@ -212,9 +212,9 @@ def train_and_evaluate_segmentation(
     *,
     arch: str = "swinunetr",
     folds: list[int] | None = None,
-    max_epochs: int = 25,
+    max_epochs: int = 15,
     lr: float = 2e-4,
-    patch_size: tuple[int, int, int] = (96, 96, 96),
+    patch_size: tuple[int, int, int] = (64, 64, 64),
     allow_cpu: bool = False,
     overwrite: bool = False,
 ) -> dict[str, Any]:
@@ -332,28 +332,34 @@ def train_and_evaluate_segmentation(
         max_label_id = len(CANONICAL_LABELS) - 1
 
         print(
-            f"[Fold {fold_id}] Starting {arch} training: train={len(train_records)} scans, val={len(val_records)} scans",
+            f"[Fold {fold_id}] Starting {arch} training: train={len(train_records)} scans, val={len(val_records)} scans, patch={patch_size}",
             flush=True,
         )
+        grad_accum_steps = 2
+        if use_amp:
+            torch.cuda.reset_peak_memory_stats()
+
         for epoch in range(1, max_epochs + 1):
             model.train()
             epoch_loss = 0.0
             steps = 0
+            optimizer.zero_grad(set_to_none=True)
             for batch in train_loader:
                 imgs = batch["image"].to(device)
                 lbls = batch["label"].to(device).long().clamp(0, max_label_id)
-                optimizer.zero_grad(set_to_none=True)
                 if use_amp:
                     with torch.amp.autocast("cuda", dtype=torch.bfloat16):
                         preds = model(imgs)
-                        loss = loss_fn(preds, lbls)
+                        loss = loss_fn(preds, lbls) / grad_accum_steps
                 else:
                     preds = model(imgs)
-                    loss = loss_fn(preds, lbls)
+                    loss = loss_fn(preds, lbls) / grad_accum_steps
                 loss.backward()
-                optimizer.step()
-                epoch_loss += float(loss.detach().cpu())
                 steps += 1
+                if steps % grad_accum_steps == 0 or steps == len(train_loader):
+                    optimizer.step()
+                    optimizer.zero_grad(set_to_none=True)
+                epoch_loss += float(loss.detach().cpu()) * grad_accum_steps
                 del imgs, lbls, preds, loss
                 if epoch == 1 and steps % 50 == 0:
                     print(
@@ -362,8 +368,13 @@ def train_and_evaluate_segmentation(
                     )
             scheduler.step()
             avg_loss = epoch_loss / max(1, steps)
+            vram_str = (
+                f" | peak_vram={torch.cuda.max_memory_allocated() / (1024**3):.2f} GiB"
+                if use_amp
+                else ""
+            )
             print(
-                f"[Fold {fold_id}] Epoch {epoch}/{max_epochs} | train_loss={avg_loss:.4f}",
+                f"[Fold {fold_id}] Epoch {epoch}/{max_epochs} | train_loss={avg_loss:.4f}{vram_str}",
                 flush=True,
             )
             if writer:

@@ -16,7 +16,8 @@ import sys
 from pathlib import Path
 
 os.environ.setdefault("PYTHONUNBUFFERED", "1")
-os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+# Avoid expandable_segments:True which conflicts with ComputeHub's CUDA VRAM hook
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "max_split_size_mb:128")
 os.environ.setdefault("USER", "computehub")
 os.environ.setdefault("LOGNAME", "computehub")
 

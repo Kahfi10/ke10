@@ -319,3 +319,7 @@ def test_backbone_trainer_uses_zero_dataloader_workers_for_docker_shm() -> None:
     assert "num_workers=0" in trainer_src
     assert "num_workers=2" not in trainer_src
     assert "persistent_workers=True" not in trainer_src
+    assert "num_samples=1" in trainer_src
+    assert "expandable_segments" not in (
+        Path(__file__).resolve().parents[1] / "job_phase2.py"
+    ).read_text(encoding="utf-8").split("os.environ.setdefault(\"PYTORCH_CUDA_ALLOC_CONF\"")[1].splitlines()[0]
