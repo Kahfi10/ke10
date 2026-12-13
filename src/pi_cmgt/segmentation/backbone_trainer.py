@@ -136,11 +136,11 @@ def _evaluate_loader(
             if use_amp and device == "cuda":
                 with torch.amp.autocast("cuda", dtype=torch.bfloat16):
                     logits = sliding_window_inference(
-                        img, roi_size=patch_size, sw_batch_size=2, predictor=model, overlap=0.25
+                        img, roi_size=patch_size, sw_batch_size=1, predictor=model, overlap=0.25
                     )
             else:
                 logits = sliding_window_inference(
-                    img, roi_size=patch_size, sw_batch_size=2, predictor=model, overlap=0.25
+                    img, roi_size=patch_size, sw_batch_size=1, predictor=model, overlap=0.25
                 )
             pred = torch.argmax(logits, dim=1)[0].cpu().numpy().astype(np.int32)
             m = compute_segmentation_metrics(pred, gt)
@@ -321,23 +321,27 @@ def train_and_evaluate_segmentation(
 
         train_ds = Dataset(data=train_records, transform=train_tf)
         val_ds = Dataset(data=val_records, transform=eval_tf)
-        train_loader = DataLoader(
-            train_ds, batch_size=1, shuffle=True, num_workers=2, persistent_workers=True
-        )
-        val_loader = DataLoader(val_ds, batch_size=1, shuffle=False, num_workers=1)
+        # num_workers=0 avoids Docker /dev/shm shared-memory exhaustion (errno 28)
+        train_loader = DataLoader(train_ds, batch_size=1, shuffle=True, num_workers=0)
+        val_loader = DataLoader(val_ds, batch_size=1, shuffle=False, num_workers=0)
 
         writer = tb_writer_cls(log_dir=str(persist_runs / f"seg_{arch}_fold_{fold_id}")) if tb_writer_cls else None
         best_val_dsc = -1.0
         best_val_rows: list[dict[str, Any]] = []
         eval_interval = max(1, min(5, max_epochs))
+        max_label_id = len(CANONICAL_LABELS) - 1
 
+        print(
+            f"[Fold {fold_id}] Starting {arch} training: train={len(train_records)} scans, val={len(val_records)} scans",
+            flush=True,
+        )
         for epoch in range(1, max_epochs + 1):
             model.train()
             epoch_loss = 0.0
             steps = 0
             for batch in train_loader:
                 imgs = batch["image"].to(device)
-                lbls = batch["label"].to(device)
+                lbls = batch["label"].to(device).long().clamp(0, max_label_id)
                 optimizer.zero_grad(set_to_none=True)
                 if use_amp:
                     with torch.amp.autocast("cuda", dtype=torch.bfloat16):
@@ -350,6 +354,12 @@ def train_and_evaluate_segmentation(
                 optimizer.step()
                 epoch_loss += float(loss.detach().cpu())
                 steps += 1
+                del imgs, lbls, preds, loss
+                if epoch == 1 and steps % 50 == 0:
+                    print(
+                        f"[Fold {fold_id}] Epoch 1 progress: {steps}/{len(train_loader)} scans",
+                        flush=True,
+                    )
             scheduler.step()
             avg_loss = epoch_loss / max(1, steps)
             print(
@@ -402,7 +412,7 @@ def train_and_evaluate_segmentation(
         model = build_segmentation_model(arch=arch, out_channels=len(CANONICAL_LABELS), patch_size=patch_size).to(device)
         model.load_state_dict(torch.load(best_fold_ckpt, map_location=device, weights_only=True))
         holdout_ds = Dataset(data=holdout_records, transform=eval_tf)
-        holdout_loader = DataLoader(holdout_ds, batch_size=1, shuffle=False, num_workers=1)
+        holdout_loader = DataLoader(holdout_ds, batch_size=1, shuffle=False, num_workers=0)
         holdout_rows = _evaluate_loader(
             model, holdout_loader, device=device, patch_size=patch_size, use_amp=use_amp
         )

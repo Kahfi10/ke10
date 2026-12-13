@@ -50,25 +50,10 @@ def ensure_phase2_packages() -> None:
         )
 
     if importlib.util.find_spec("radiomics") is None:
-        print("Attempting optional PyRadiomics install (--no-build-isolation)...", flush=True)
-        proc = subprocess.run(
-            [
-                sys.executable,
-                "-m",
-                "pip",
-                "install",
-                "--no-build-isolation",
-                "--upgrade-strategy",
-                "only-if-needed",
-                "pyradiomics>=3.1",
-            ],
-            check=False,
+        print(
+            "PyRadiomics wheel not present; using built-in pure-NumPy/SciPy IBSI radiomics extractor.",
+            flush=True,
         )
-        if proc.returncode != 0:
-            print(
-                "PyRadiomics C-extension build skipped; using built-in pure-NumPy IBSI radiomics extractor.",
-                flush=True,
-            )
 
     site.addsitedir(site.getusersitepackages())
     local_bin = "/persist/.local/bin"

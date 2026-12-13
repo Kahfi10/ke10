@@ -306,3 +306,16 @@ def test_phase2_cli_and_entrypoint_delegation(tmp_path: Path) -> None:
         rc = cli_mod.main(["--stage", "all", "--data-root", str(tmp_path)])
     assert rc == 0
     assert (tmp_path / "outputs/phase2/phase2_summary.json").exists()
+
+
+def test_backbone_trainer_uses_zero_dataloader_workers_for_docker_shm() -> None:
+    trainer_src = (
+        Path(__file__).resolve().parents[1]
+        / "src"
+        / "pi_cmgt"
+        / "segmentation"
+        / "backbone_trainer.py"
+    ).read_text(encoding="utf-8")
+    assert "num_workers=0" in trainer_src
+    assert "num_workers=2" not in trainer_src
+    assert "persistent_workers=True" not in trainer_src
