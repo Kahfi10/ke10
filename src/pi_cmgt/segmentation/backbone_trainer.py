@@ -1,4 +1,4 @@
-"""5-fold MONAI 3D SwinUNETR / SegResNet segmentation trainer (10 GB VRAM-safe, BF16)."""
+"""5-fold MONAI 3D SwinUNETR / SegResNet segmentation trainer (10 GB VRAM-safe, BF16, pre-cropped cache)."""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ os.environ.setdefault("LOGNAME", "computehub")
 import nibabel as nib
 import numpy as np
 import pandas as pd
+from tqdm import tqdm
 
 from .label_harmonization import CANONICAL_LABELS
 from .metrics import compute_segmentation_metrics
@@ -72,96 +73,246 @@ def build_segmentation_model(
     raise ValueError(f"Unsupported segmentation architecture: {arch}")
 
 
-def _build_monai_transforms(patch_size: tuple[int, int, int], *, is_train: bool) -> Any:
-    from monai.transforms import (  # type: ignore[import-not-found]
-        Compose,
-        EnsureChannelFirstd,
-        EnsureTyped,
-        LoadImaged,
-        Orientationd,
-        RandCropByPosNegLabeld,
-        RandFlipd,
-        RandScaleIntensityd,
-        SpatialPadd,
-    )
+def crop_to_spine_roi(
+    image: np.ndarray,
+    label: np.ndarray,
+    *,
+    margin_vox: tuple[int, int, int] = (20, 20, 16),
+    min_size: tuple[int, int, int] = (64, 64, 64),
+) -> tuple[np.ndarray, np.ndarray]:
+    """Crop 3D volume around foreground spine mask + margin, padding up to min_size if needed."""
+    img = np.asarray(image, dtype=np.float32)
+    lbl = np.asarray(label, dtype=np.uint8)
+    fg = lbl > 0
+    if np.any(fg):
+        coords = np.argwhere(fg)
+        lo = np.maximum(coords.min(axis=0) - np.array(margin_vox), 0)
+        hi = np.minimum(coords.max(axis=0) + np.array(margin_vox) + 1, img.shape)
+        img = img[lo[0] : hi[0], lo[1] : hi[1], lo[2] : hi[2]]
+        lbl = lbl[lo[0] : hi[0], lo[1] : hi[1], lo[2] : hi[2]]
 
-    common = [
-        LoadImaged(keys=["image", "label"], image_only=True),
-        EnsureChannelFirstd(keys=["image", "label"]),
-        Orientationd(keys=["image", "label"], axcodes="RAS"),
-        SpatialPadd(keys=["image", "label"], spatial_size=patch_size),
-    ]
-    if is_train:
-        common.extend(
-            [
-                RandCropByPosNegLabeld(
-                    keys=["image", "label"],
-                    label_key="label",
-                    spatial_size=patch_size,
-                    pos=2,
-                    neg=1,
-                    num_samples=1,
-                    image_key="image",
-                    image_threshold=0,
-                    allow_smaller=True,
-                ),
-                RandFlipd(keys=["image", "label"], prob=0.5, spatial_axis=0),
-                RandScaleIntensityd(keys=["image"], factors=0.1, prob=0.3),
-            ]
+    pad_widths: list[tuple[int, int]] = []
+    for axis in range(3):
+        deficit = max(0, int(min_size[axis]) - img.shape[axis])
+        before = deficit // 2
+        after = deficit - before
+        pad_widths.append((before, after))
+
+    if any(b > 0 or a > 0 for b, a in pad_widths):
+        img = np.pad(img, pad_widths, mode="constant", constant_values=0.0)
+        lbl = np.pad(lbl, pad_widths, mode="constant", constant_values=0)
+
+    return np.ascontiguousarray(img, dtype=np.float32), np.ascontiguousarray(lbl, dtype=np.uint8)
+
+
+def prepare_segmentation_crop_cache(
+    harm_df: pd.DataFrame,
+    cache_dir: Path,
+    *,
+    min_size: tuple[int, int, int] = (64, 64, 64),
+    overwrite: bool = False,
+) -> pd.DataFrame:
+    """Pre-crop spine ROIs once and save uncompressed .npz files for fast epoch I/O."""
+    cache_dir = Path(cache_dir)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    cached_rows: list[dict[str, Any]] = []
+
+    for _, row in tqdm(
+        harm_df.iterrows(),
+        total=len(harm_df),
+        desc="Phase2 Spine Crop Cache",
+        unit="vol",
+    ):
+        pid = str(row["patient_id"])
+        suid = str(row["series_uid"])
+        ds = str(row["dataset"])
+        npz_path = cache_dir / f"{pid}__{suid}.npz"
+
+        if not npz_path.exists() or overwrite:
+            img_arr = np.asarray(nib.load(str(row["image_nii_path"])).get_fdata(), dtype=np.float32)
+            lbl_arr = np.asarray(nib.load(str(row["canonical_mask_path"])).get_fdata(), dtype=np.uint8)
+            if img_arr.shape != lbl_arr.shape:
+                logger.warning("Skipping %s: shape mismatch %s vs %s", pid, img_arr.shape, lbl_arr.shape)
+                continue
+            c_img, c_lbl = crop_to_spine_roi(img_arr, lbl_arr, min_size=min_size)
+            tmp_npz = npz_path.with_suffix(".tmp.npz")
+            np.savez(tmp_npz, image=c_img, label=c_lbl)
+            tmp_npz.replace(npz_path)
+
+        cached_rows.append(
+            {
+                "patient_id": pid,
+                "dataset": ds,
+                "series_uid": suid,
+                "npz_path": str(npz_path),
+            }
         )
-    common.append(EnsureTyped(keys=["image", "label"]))
-    return Compose(common)
+
+    return pd.DataFrame(cached_rows)
 
 
-def _evaluate_loader(
+def fast_multiclass_dice(
+    pred_mask: np.ndarray,
+    gt_mask: np.ndarray,
+    *,
+    class_ids: tuple[int, ...] = (1, 2, 3),
+) -> float:
+    """Compute fast macro-mean Dice across present classes (no slow EDT during epochs)."""
+    pred = np.asarray(pred_mask)
+    gt = np.asarray(gt_mask)
+    scores: list[float] = []
+    for cid in class_ids:
+        p = pred == cid
+        g = gt == cid
+        ps = int(np.sum(p))
+        gs = int(np.sum(g))
+        if ps == 0 and gs == 0:
+            continue
+        if ps == 0 or gs == 0:
+            scores.append(0.0)
+        else:
+            inter = int(np.sum(p & g))
+            scores.append(float(2.0 * inter / (ps + gs)))
+    return float(np.mean(scores)) if scores else 0.0
+
+
+def _load_crop_sample(npz_path: str) -> tuple[np.ndarray, np.ndarray]:
+    with np.load(npz_path) as data:
+        return data["image"].astype(np.float32, copy=False), data["label"].astype(np.uint8, copy=False)
+
+
+def _sample_pos_neg_patch(
+    image: np.ndarray,
+    label: np.ndarray,
+    patch_size: tuple[int, int, int],
+    rng: np.random.Generator,
+    *,
+    pos_prob: float = 0.75,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Sample one 3D patch (C=1, X, Y, Z) biased toward spine/canal/sacrum foreground."""
+    shape = image.shape
+    pz, py, px = patch_size
+    max_z = max(0, shape[0] - pz)
+    max_y = max(0, shape[1] - py)
+    max_x = max(0, shape[2] - px)
+
+    fg_coords = np.argwhere(label > 0)
+    if len(fg_coords) > 0 and rng.random() < pos_prob:
+        center = fg_coords[int(rng.integers(0, len(fg_coords)))]
+        z0 = int(np.clip(center[0] - pz // 2 + int(rng.integers(-8, 9)), 0, max_z))
+        y0 = int(np.clip(center[1] - py // 2 + int(rng.integers(-8, 9)), 0, max_y))
+        x0 = int(np.clip(center[2] - px // 2 + int(rng.integers(-8, 9)), 0, max_x))
+    else:
+        z0 = int(rng.integers(0, max_z + 1)) if max_z > 0 else 0
+        y0 = int(rng.integers(0, max_y + 1)) if max_y > 0 else 0
+        x0 = int(rng.integers(0, max_x + 1)) if max_x > 0 else 0
+
+    p_img = image[z0 : z0 + pz, y0 : y0 + py, x0 : x0 + px]
+    p_lbl = label[z0 : z0 + pz, y0 : y0 + py, x0 : x0 + px]
+
+    # Lightweight random axis flip & intensity scale augmentation
+    if rng.random() < 0.5:
+        p_img = p_img[::-1].copy()
+        p_lbl = p_lbl[::-1].copy()
+    if rng.random() < 0.3:
+        scale = float(rng.uniform(0.9, 1.1))
+        p_img = p_img * scale
+
+    return p_img[None, ...], p_lbl[None, ...]
+
+
+def _predict_crop_volume(
     model: Any,
-    loader: Any,
+    img_np: np.ndarray,
+    *,
+    device: str,
+    patch_size: tuple[int, int, int],
+    use_amp: bool,
+) -> np.ndarray:
+    import torch
+    from monai.inferers import sliding_window_inference  # type: ignore[import-not-found]
+
+    tensor_in = torch.from_numpy(img_np[None, None, ...]).to(device)
+    with torch.no_grad():
+        if use_amp and device == "cuda":
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                logits = sliding_window_inference(
+                    tensor_in,
+                    roi_size=patch_size,
+                    sw_batch_size=2,
+                    predictor=model,
+                    overlap=0.25,
+                    sw_device=device,
+                    device="cpu",
+                )
+        else:
+            logits = sliding_window_inference(
+                tensor_in,
+                roi_size=patch_size,
+                sw_batch_size=2,
+                predictor=model,
+                overlap=0.25,
+                sw_device=device,
+                device="cpu",
+            )
+    pred = torch.argmax(logits, dim=1)[0].cpu().numpy().astype(np.int32)
+    del tensor_in, logits
+    return pred
+
+
+def _evaluate_records_fast_dice(
+    model: Any,
+    records: list[dict[str, Any]],
+    *,
+    device: str,
+    patch_size: tuple[int, int, int],
+    use_amp: bool,
+) -> float:
+    model.eval()
+    dices: list[float] = []
+    for rec in records:
+        img_np, lbl_np = _load_crop_sample(rec["npz_path"])
+        pred = _predict_crop_volume(
+            model, img_np, device=device, patch_size=patch_size, use_amp=use_amp
+        )
+        dices.append(fast_multiclass_dice(pred, lbl_np))
+    return float(np.mean(dices)) if dices else 0.0
+
+
+def _evaluate_records_full_metrics(
+    model: Any,
+    records: list[dict[str, Any]],
     *,
     device: str,
     patch_size: tuple[int, int, int],
     use_amp: bool,
 ) -> list[dict[str, Any]]:
-    import torch
-    from monai.inferers import sliding_window_inference  # type: ignore[import-not-found]
-
     model.eval()
     rows: list[dict[str, Any]] = []
-    with torch.no_grad():
-        for batch in loader:
-            img = batch["image"].to(device)
-            gt = batch["label"][0, 0].cpu().numpy().astype(np.int32)
-            pid = str(batch["patient_id"][0])
-            ds = str(batch["dataset"][0])
-
-            if use_amp and device == "cuda":
-                with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-                    logits = sliding_window_inference(
-                        img, roi_size=patch_size, sw_batch_size=1, predictor=model, overlap=0.25
-                    )
-            else:
-                logits = sliding_window_inference(
-                    img, roi_size=patch_size, sw_batch_size=1, predictor=model, overlap=0.25
-                )
-            pred = torch.argmax(logits, dim=1)[0].cpu().numpy().astype(np.int32)
-            m = compute_segmentation_metrics(pred, gt)
-            rows.append(
-                {
-                    "patient_id": pid,
-                    "dataset": ds,
-                    "mean_dsc": m["mean"]["dsc"],
-                    "mean_nsd": m["mean"]["nsd"],
-                    "mean_hd95_mm": m["mean"]["hd95_mm"],
-                    "vertebra_dsc": m["per_class"]["vertebral_body"]["dsc"],
-                    "vertebra_nsd": m["per_class"]["vertebral_body"]["nsd"],
-                    "vertebra_hd95_mm": m["per_class"]["vertebral_body"]["hd95_mm"],
-                    "canal_dsc": m["per_class"]["spinal_canal"]["dsc"],
-                    "canal_nsd": m["per_class"]["spinal_canal"]["nsd"],
-                    "canal_hd95_mm": m["per_class"]["spinal_canal"]["hd95_mm"],
-                    "sacrum_dsc": m["per_class"]["sacrum"]["dsc"],
-                    "sacrum_nsd": m["per_class"]["sacrum"]["nsd"],
-                    "sacrum_hd95_mm": m["per_class"]["sacrum"]["hd95_mm"],
-                }
-            )
+    for rec in records:
+        img_np, lbl_np = _load_crop_sample(rec["npz_path"])
+        pred = _predict_crop_volume(
+            model, img_np, device=device, patch_size=patch_size, use_amp=use_amp
+        )
+        m = compute_segmentation_metrics(pred, lbl_np.astype(np.int32))
+        rows.append(
+            {
+                "patient_id": str(rec["patient_id"]),
+                "dataset": str(rec["dataset"]),
+                "mean_dsc": m["mean"]["dsc"],
+                "mean_nsd": m["mean"]["nsd"],
+                "mean_hd95_mm": m["mean"]["hd95_mm"],
+                "vertebra_dsc": m["per_class"]["vertebral_body"]["dsc"],
+                "vertebra_nsd": m["per_class"]["vertebral_body"]["nsd"],
+                "vertebra_hd95_mm": m["per_class"]["vertebral_body"]["hd95_mm"],
+                "canal_dsc": m["per_class"]["spinal_canal"]["dsc"],
+                "canal_nsd": m["per_class"]["spinal_canal"]["nsd"],
+                "canal_hd95_mm": m["per_class"]["spinal_canal"]["hd95_mm"],
+                "sacrum_dsc": m["per_class"]["sacrum"]["dsc"],
+                "sacrum_nsd": m["per_class"]["sacrum"]["nsd"],
+                "sacrum_hd95_mm": m["per_class"]["sacrum"]["hd95_mm"],
+            }
+        )
     return rows
 
 
@@ -212,23 +363,18 @@ def train_and_evaluate_segmentation(
     *,
     arch: str = "swinunetr",
     folds: list[int] | None = None,
-    max_epochs: int = 15,
-    lr: float = 2e-4,
+    max_epochs: int = 25,
+    lr: float = 3e-4,
     patch_size: tuple[int, int, int] = (64, 64, 64),
     allow_cpu: bool = False,
     overwrite: bool = False,
 ) -> dict[str, Any]:
-    """Train 5-fold 3D segmentation backbone with strict patient splits and export Table 2."""
+    """Train 5-fold 3D segmentation backbone on pre-cropped spine ROIs and export Table 2."""
     import torch
-    from monai.data import DataLoader, Dataset  # type: ignore[import-not-found]
     from monai.losses import DiceCELoss  # type: ignore[import-not-found]
 
     device = require_cuda(allow_cpu=allow_cpu)
     use_amp = device == "cuda"
-    try:
-        torch.multiprocessing.set_sharing_strategy("file_system")
-    except RuntimeError:
-        pass
 
     data_root = Path(data_root)
     prep_root = data_root / "preprocessed"
@@ -245,12 +391,18 @@ def train_and_evaluate_segmentation(
             lambda p: bool(p) and Path(p).exists()
         )
     ].copy()
-    # Train & evaluate Table 2 strictly on expert-annotated spine cohorts (SPIDER + Spine-Mets-CT-SEG)
     expert_df = harm_df[harm_df["dataset"].isin(["spider", "spine_mets_ct_seg"])].copy()
     if not expert_df.empty:
         harm_df = expert_df
     if harm_df.empty:
         raise ValueError("No valid harmonized canonical masks found for segmentation training.")
+
+    crop_cache_dir = prep_root / "seg_crop_cache"
+    crop_df = prepare_segmentation_crop_cache(
+        harm_df, crop_cache_dir, min_size=patch_size, overwrite=overwrite
+    )
+    if crop_df.empty:
+        raise ValueError("Spine crop cache produced 0 valid volumes.")
 
     splits_data = json.loads(splits_json.read_text(encoding="utf-8"))
     target_folds = folds if folds is not None else sorted(int(k) for k in splits_data["folds"].keys())
@@ -269,23 +421,12 @@ def train_and_evaluate_segmentation(
     except ImportError:
         pass
 
-    def _rows_to_records(sub_df: pd.DataFrame) -> list[dict[str, Any]]:
-        return [
-            {
-                "image": str(r["image_nii_path"]),
-                "label": str(r["canonical_mask_path"]),
-                "patient_id": str(r["patient_id"]),
-                "dataset": str(r["dataset"]),
-            }
-            for _, r in sub_df.iterrows()
-        ]
-
-    train_tf = _build_monai_transforms(patch_size, is_train=True)
-    eval_tf = _build_monai_transforms(patch_size, is_train=False)
-
     all_eval_rows: list[dict[str, Any]] = []
     best_fold_ckpt: Path | None = None
     best_overall_dsc = -1.0
+    max_label_id = len(CANONICAL_LABELS) - 1
+    patches_per_scan = 2
+    grad_accum_steps = 2
 
     for fold_id in target_folds:
         fold_key = str(fold_id)
@@ -296,11 +437,16 @@ def train_and_evaluate_segmentation(
         fold_ckpt = ckpt_dir / f"seg_{arch}_fold_{fold_id}_best.pt"
         fold_eval_csv = out_dir / f"seg_{arch}_fold_{fold_id}_val.csv"
 
-        train_records = _rows_to_records(harm_df[harm_df["patient_id"].isin(train_pids)])
-        val_records = _rows_to_records(harm_df[harm_df["patient_id"].isin(val_pids)])
+        train_records = crop_df[crop_df["patient_id"].isin(train_pids)].to_dict(orient="records")
+        val_records = crop_df[crop_df["patient_id"].isin(val_pids)].to_dict(orient="records")
 
         if not train_records or not val_records:
-            logger.warning("Skipping fold %d: empty train (%d) or val (%d)", fold_id, len(train_records), len(val_records))
+            logger.warning(
+                "Skipping fold %d: empty train (%d) or val (%d)",
+                fold_id,
+                len(train_records),
+                len(val_records),
+            )
             continue
 
         if fold_ckpt.exists() and fold_eval_csv.exists() and not overwrite:
@@ -313,61 +459,65 @@ def train_and_evaluate_segmentation(
                 best_fold_ckpt = fold_ckpt
             continue
 
+        rng = np.random.default_rng(42 + fold_id)
         torch.manual_seed(42 + fold_id)
-        model = build_segmentation_model(arch=arch, out_channels=len(CANONICAL_LABELS), patch_size=patch_size).to(device)
+        model = build_segmentation_model(
+            arch=arch, out_channels=len(CANONICAL_LABELS), patch_size=patch_size
+        ).to(device)
         loss_fn = DiceCELoss(to_onehot_y=True, softmax=True)
         optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-5)
         scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, max_epochs))
 
-        train_ds = Dataset(data=train_records, transform=train_tf)
-        val_ds = Dataset(data=val_records, transform=eval_tf)
-        # num_workers=0 avoids Docker /dev/shm shared-memory exhaustion (errno 28)
-        train_loader = DataLoader(train_ds, batch_size=1, shuffle=True, num_workers=0)
-        val_loader = DataLoader(val_ds, batch_size=1, shuffle=False, num_workers=0)
-
-        writer = tb_writer_cls(log_dir=str(persist_runs / f"seg_{arch}_fold_{fold_id}")) if tb_writer_cls else None
+        writer = (
+            tb_writer_cls(log_dir=str(persist_runs / f"seg_{arch}_fold_{fold_id}"))
+            if tb_writer_cls
+            else None
+        )
         best_val_dsc = -1.0
-        best_val_rows: list[dict[str, Any]] = []
         eval_interval = max(1, min(5, max_epochs))
-        max_label_id = len(CANONICAL_LABELS) - 1
 
         print(
-            f"[Fold {fold_id}] Starting {arch} training: train={len(train_records)} scans, val={len(val_records)} scans, patch={patch_size}",
+            f"[Fold {fold_id}] Starting {arch} on pre-cropped ROIs: train={len(train_records)}, val={len(val_records)}, patch={patch_size}",
             flush=True,
         )
-        grad_accum_steps = 2
         if use_amp:
             torch.cuda.reset_peak_memory_stats()
 
         for epoch in range(1, max_epochs + 1):
             model.train()
+            order = rng.permutation(len(train_records))
             epoch_loss = 0.0
-            steps = 0
+            step_cnt = 0
             optimizer.zero_grad(set_to_none=True)
-            for batch in train_loader:
-                imgs = batch["image"].to(device)
-                lbls = batch["label"].to(device).long().clamp(0, max_label_id)
-                if use_amp:
-                    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+
+            for idx_pos, rec_idx in enumerate(order, start=1):
+                rec = train_records[int(rec_idx)]
+                img_np, lbl_np = _load_crop_sample(rec["npz_path"])
+                for _ in range(patches_per_scan):
+                    p_img, p_lbl = _sample_pos_neg_patch(img_np, lbl_np, patch_size, rng)
+                    imgs = torch.from_numpy(p_img[None, ...]).to(device)
+                    lbls = torch.from_numpy(p_lbl[None, ...]).to(device).long().clamp(0, max_label_id)
+                    if use_amp:
+                        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                            preds = model(imgs)
+                            loss = loss_fn(preds, lbls) / grad_accum_steps
+                    else:
                         preds = model(imgs)
                         loss = loss_fn(preds, lbls) / grad_accum_steps
-                else:
-                    preds = model(imgs)
-                    loss = loss_fn(preds, lbls) / grad_accum_steps
-                loss.backward()
-                steps += 1
-                if steps % grad_accum_steps == 0 or steps == len(train_loader):
-                    optimizer.step()
-                    optimizer.zero_grad(set_to_none=True)
-                epoch_loss += float(loss.detach().cpu()) * grad_accum_steps
-                del imgs, lbls, preds, loss
-                if epoch == 1 and steps % 50 == 0:
-                    print(
-                        f"[Fold {fold_id}] Epoch 1 progress: {steps}/{len(train_loader)} scans",
-                        flush=True,
-                    )
+                    loss.backward()
+                    step_cnt += 1
+                    if step_cnt % grad_accum_steps == 0:
+                        optimizer.step()
+                        optimizer.zero_grad(set_to_none=True)
+                    epoch_loss += float(loss.detach().cpu()) * grad_accum_steps
+                    del imgs, lbls, preds, loss
+
+            if step_cnt % grad_accum_steps != 0:
+                optimizer.step()
+                optimizer.zero_grad(set_to_none=True)
+
             scheduler.step()
-            avg_loss = epoch_loss / max(1, steps)
+            avg_loss = epoch_loss / max(1, step_cnt)
             vram_str = (
                 f" | peak_vram={torch.cuda.max_memory_allocated() / (1024**3):.2f} GiB"
                 if use_amp
@@ -381,28 +531,31 @@ def train_and_evaluate_segmentation(
                 writer.add_scalar("train/loss", avg_loss, epoch)
 
             if epoch % eval_interval == 0 or epoch == max_epochs:
-                val_rows = _evaluate_loader(
-                    model, val_loader, device=device, patch_size=patch_size, use_amp=use_amp
+                fast_dsc = _evaluate_records_fast_dice(
+                    model, val_records, device=device, patch_size=patch_size, use_amp=use_amp
                 )
-                mean_dsc = float(np.nanmean([r["mean_dsc"] for r in val_rows]))
                 if writer:
-                    writer.add_scalar("val/mean_dsc", mean_dsc, epoch)
+                    writer.add_scalar("val/fast_dsc", fast_dsc, epoch)
                 logger.info(
                     "Fold %d Epoch %d/%d | loss=%.4f | val_DSC=%.4f",
                     fold_id,
                     epoch,
                     max_epochs,
                     avg_loss,
-                    mean_dsc,
+                    fast_dsc,
                 )
-                if mean_dsc > best_val_dsc or best_val_dsc < 0:
-                    best_val_dsc = mean_dsc
-                    best_val_rows = val_rows
+                if fast_dsc > best_val_dsc or best_val_dsc < 0:
+                    best_val_dsc = fast_dsc
                     torch.save(model.state_dict(), fold_ckpt)
 
         if writer:
             writer.close()
 
+        # Final full surface evaluation (DSC, NSD, HD95) once per fold on best checkpoint
+        model.load_state_dict(torch.load(fold_ckpt, map_location=device, weights_only=True))
+        best_val_rows = _evaluate_records_full_metrics(
+            model, val_records, device=device, patch_size=patch_size, use_amp=use_amp
+        )
         for r in best_val_rows:
             r["fold"] = fold_id
             r["eval_split"] = "cv_val"
@@ -413,19 +566,20 @@ def train_and_evaluate_segmentation(
             best_overall_dsc = best_val_dsc
             best_fold_ckpt = fold_ckpt
 
+        del model, optimizer, scheduler
         if device == "cuda":
             torch.cuda.empty_cache()
 
     # Locked Hold-out Test Evaluation using best CV fold checkpoint
     holdout_pids = set(splits_data["holdout_patients"])
-    holdout_records = _rows_to_records(harm_df[harm_df["patient_id"].isin(holdout_pids)])
+    holdout_records = crop_df[crop_df["patient_id"].isin(holdout_pids)].to_dict(orient="records")
     if holdout_records and best_fold_ckpt is not None and best_fold_ckpt.exists():
-        model = build_segmentation_model(arch=arch, out_channels=len(CANONICAL_LABELS), patch_size=patch_size).to(device)
+        model = build_segmentation_model(
+            arch=arch, out_channels=len(CANONICAL_LABELS), patch_size=patch_size
+        ).to(device)
         model.load_state_dict(torch.load(best_fold_ckpt, map_location=device, weights_only=True))
-        holdout_ds = Dataset(data=holdout_records, transform=eval_tf)
-        holdout_loader = DataLoader(holdout_ds, batch_size=1, shuffle=False, num_workers=0)
-        holdout_rows = _evaluate_loader(
-            model, holdout_loader, device=device, patch_size=patch_size, use_amp=use_amp
+        holdout_rows = _evaluate_records_full_metrics(
+            model, holdout_records, device=device, patch_size=patch_size, use_amp=use_amp
         )
         for r in holdout_rows:
             r["fold"] = -1

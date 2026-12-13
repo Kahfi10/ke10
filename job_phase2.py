@@ -75,7 +75,7 @@ def run() -> int:
             "--arch",
             "swinunetr",
             "--epochs",
-            "15",
+            "25",
             "--fast-totalseg",
             "--workers",
             "4",

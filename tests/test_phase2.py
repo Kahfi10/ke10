@@ -289,7 +289,7 @@ def test_phase2_cli_and_entrypoint_delegation(tmp_path: Path) -> None:
             "--arch",
             "swinunetr",
             "--epochs",
-            "15",
+            "25",
             "--fast-totalseg",
             "--workers",
             "4",
@@ -308,7 +308,38 @@ def test_phase2_cli_and_entrypoint_delegation(tmp_path: Path) -> None:
     assert (tmp_path / "outputs/phase2/phase2_summary.json").exists()
 
 
-def test_backbone_trainer_uses_zero_dataloader_workers_for_docker_shm() -> None:
+def test_backbone_crop_cache_and_vram_safeguards(tmp_path: Path) -> None:
+    from pi_cmgt.segmentation.backbone_trainer import (
+        crop_to_spine_roi,
+        fast_multiclass_dice,
+        prepare_segmentation_crop_cache,
+    )
+
+    # Create a large sparse volume with small spine foreground in the center
+    img = np.zeros((160, 160, 140), dtype=np.float32)
+    lbl = np.zeros((160, 160, 140), dtype=np.uint8)
+    img[70:90, 70:90, 60:90] = 0.8
+    lbl[70:90, 70:90, 60:90] = 1
+
+    c_img, c_lbl = crop_to_spine_roi(img, lbl, margin_vox=(10, 10, 10), min_size=(64, 64, 64))
+    assert c_img.shape == c_lbl.shape
+    assert all(d >= 64 for d in c_img.shape)
+    assert c_img.shape[0] < img.shape[0]
+    assert int(np.sum(c_lbl == 1)) == int(np.sum(lbl == 1))
+    assert fast_multiclass_dice(c_lbl, c_lbl) == 1.0
+
+    # Verify npz crop cache creation
+    img_p = tmp_path / "vol.nii.gz"
+    lbl_p = tmp_path / "msk.nii.gz"
+    nib.save(nib.Nifti1Image(img, np.eye(4)), str(img_p))
+    nib.save(nib.Nifti1Image(lbl, np.eye(4)), str(lbl_p))
+    harm_df = pd.DataFrame(
+        [{"patient_id": "P1", "dataset": "spider", "series_uid": "s1", "image_nii_path": str(img_p), "canonical_mask_path": str(lbl_p)}]
+    )
+    cache_df = prepare_segmentation_crop_cache(harm_df, tmp_path / "cache")
+    assert len(cache_df) == 1
+    assert Path(cache_df.iloc[0]["npz_path"]).exists()
+
     trainer_src = (
         Path(__file__).resolve().parents[1]
         / "src"
@@ -316,10 +347,8 @@ def test_backbone_trainer_uses_zero_dataloader_workers_for_docker_shm() -> None:
         / "segmentation"
         / "backbone_trainer.py"
     ).read_text(encoding="utf-8")
-    assert "num_workers=0" in trainer_src
-    assert "num_workers=2" not in trainer_src
-    assert "persistent_workers=True" not in trainer_src
-    assert "num_samples=1" in trainer_src
+    assert 'device="cpu"' in trainer_src
+    assert "DataLoader" not in trainer_src
     assert "expandable_segments" not in (
         Path(__file__).resolve().parents[1] / "job_phase2.py"
-    ).read_text(encoding="utf-8").split("os.environ.setdefault(\"PYTORCH_CUDA_ALLOC_CONF\"")[1].splitlines()[0]
+    ).read_text(encoding="utf-8").split('os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF"')[1].splitlines()[0]
