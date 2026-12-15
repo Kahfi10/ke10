@@ -63,9 +63,43 @@ def ensure_phase2_packages() -> None:
     importlib.invalidate_caches()
 
 
+def ensure_phase2_v2_clean_geometry() -> None:
+    """One-time migration: repair Spine-Mets DICOM-SEG geometry & reset v1 outputs while keeping TotalSegmentator."""
+    import json
+    import shutil
+    from pi_cmgt.config import default_computehub_data_root
+    from pi_cmgt.segmentation import repair_spine_mets_masks
+
+    data_root = default_computehub_data_root(None)
+    prep_root = data_root / "preprocessed"
+    harm_csv = prep_root / "harmonized_segmentation_manifest.csv"
+    marker = prep_root / ".phase2_v2_geom_ready"
+    if not harm_csv.exists() or marker.exists():
+        return
+
+    print("=== [v2 Upgrade] Repairing Spine-Mets DICOM-SEG Physical Alignment ===", flush=True)
+    repair_info = repair_spine_mets_masks(data_root)
+    print(f"Spine-Mets alignment repair result: {repair_info}", flush=True)
+
+    ckpt_dir = data_root / "checkpoints" / "segmentation"
+    out_dir = data_root / "outputs" / "phase2"
+    for p in list(ckpt_dir.glob("seg_*.pt")) if ckpt_dir.exists() else []:
+        p.unlink(missing_ok=True)
+    if out_dir.exists():
+        for pattern in ("seg_*.csv", "table2_*", "segmentation_metrics_per_fold.csv"):
+            for p in out_dir.glob(pattern):
+                p.unlink(missing_ok=True)
+        rad_dir = out_dir / "radiomics"
+        if rad_dir.exists():
+            shutil.rmtree(rad_dir, ignore_errors=True)
+
+    marker.write_text(json.dumps(repair_info, indent=2), encoding="utf-8")
+
+
 def run() -> int:
     """Ensure Phase 2 dependencies and execute resumable end-to-end Phase 2 pipeline."""
     ensure_phase2_packages()
+    ensure_phase2_v2_clean_geometry()
     from scripts import run_phase2
 
     exit_code = run_phase2.main(
@@ -75,16 +109,21 @@ def run() -> int:
             "--arch",
             "swinunetr",
             "--epochs",
-            "25",
+            "40",
             "--fast-totalseg",
             "--workers",
             "8",
         ]
     )
-    t2_md = Path("/persist/pi_cmgt_data/outputs/phase2/table2_segmentation_summary.md")
-    if t2_md.exists():
-        print("\n=== Table 2 Segmentation Summary ===")
-        print(t2_md.read_text(encoding="utf-8"), flush=True)
+    out_dir = Path("/persist/pi_cmgt_data/outputs/phase2")
+    for title, fname in (
+        ("Table 2 Segmentation Summary", "table2_segmentation_summary.md"),
+        ("Table 2 By-Dataset Breakdown", "table2_by_dataset_summary.md"),
+    ):
+        md_path = out_dir / fname
+        if md_path.exists():
+            print(f"\n=== {title} ===")
+            print(md_path.read_text(encoding="utf-8"), flush=True)
     print(
         "Selesai Fase 2! Hasil Table 2 (DSC/NSD/HD95), checkpoints, dan fitur radiomics tersimpan di /persist/pi_cmgt_data/outputs/phase2/."
     )

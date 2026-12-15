@@ -278,6 +278,42 @@ def convert_dicom_series_to_nifti(
     return {"status": "converted", "image_nii": str(out_nii), **meta}
 
 
+def _extract_dicom_seg_geometry(ds: Any) -> tuple[np.ndarray, np.ndarray, np.ndarray, float, float, float | None]:
+    """Extract (row_cos, col_cos, slice_norm, dx, dy, fallback_dz) from DICOM-SEG metadata."""
+    sfg = getattr(ds, "SharedFunctionalGroupsSequence", [None])[0]
+    pffg0 = ds.PerFrameFunctionalGroupsSequence[0]
+
+    ori_seq = (getattr(sfg, "PlaneOrientationSequence", None) if sfg else None) or getattr(
+        pffg0, "PlaneOrientationSequence", None
+    )
+    if not ori_seq:
+        raise ValueError("DICOM-SEG missing ImageOrientationPatient metadata")
+    iop = [float(v) for v in ori_seq[0].ImageOrientationPatient]
+    row_cos = np.array(iop[0:3], dtype=np.float64)
+    col_cos = np.array(iop[3:6], dtype=np.float64)
+    row_cos /= max(float(np.linalg.norm(row_cos)), 1e-12)
+    col_cos /= max(float(np.linalg.norm(col_cos)), 1e-12)
+    slice_norm = np.cross(row_cos, col_cos)
+    slice_norm /= max(float(np.linalg.norm(slice_norm)), 1e-12)
+
+    pm_seq = (getattr(sfg, "PixelMeasuresSequence", None) if sfg else None) or getattr(
+        pffg0, "PixelMeasuresSequence", None
+    )
+    if not pm_seq:
+        raise ValueError("DICOM-SEG missing PixelMeasuresSequence metadata")
+    pm = pm_seq[0]
+    px = [float(v) for v in pm.PixelSpacing]
+    dy, dx = px[0], px[1]  # DICOM PixelSpacing is [row_spacing (dY), col_spacing (dX)]
+
+    fallback_dz = None
+    for attr in ("SpacingBetweenSlices", "SliceThickness"):
+        val = getattr(pm, attr, None)
+        if val is not None and float(val) > 0:
+            fallback_dz = float(val)
+            break
+    return row_cos, col_cos, slice_norm, dx, dy, fallback_dz
+
+
 def convert_dicom_seg_to_nifti(
     seg_dcm_path: Path,
     ref_image_nii: Path,
@@ -285,65 +321,126 @@ def convert_dicom_seg_to_nifti(
     *,
     overwrite: bool = False,
 ) -> dict[str, Any]:
-    """Convert a DICOM-SEG file into a multi-label NIfTI mask aligned to ref_image_nii."""
+    """Convert a DICOM-SEG file into a multi-label NIfTI mask physically aligned to ref_image_nii."""
     sitk = _require_sitk()
     try:
-        import highdicom as hd  # type: ignore[import-not-found]
+        import pydicom  # type: ignore[import-not-found]
     except ImportError as exc:
         raise ImportError(
-            "highdicom is required to decode DICOM-SEG masks."
+            "pydicom is required to decode DICOM-SEG masks."
         ) from exc
 
     out_mask_nii = Path(out_mask_nii)
     if out_mask_nii.exists() and not overwrite:
         return {"status": "skipped", "mask_nii": str(out_mask_nii)}
 
-    seg = hd.seg.segread(str(seg_dcm_path))
+    ds = pydicom.dcmread(str(seg_dcm_path))
     ref_img = sitk.ReadImage(str(ref_image_nii))
 
-    # Build combined integer label volume in physical space via segment descriptions
     label_map: dict[int, str] = {}
-    segment_numbers = [int(s.SegmentNumber) for s in seg.SegmentSequence]
-    for desc in seg.SegmentSequence:
-        label_map[int(desc.SegmentNumber)] = str(desc.SegmentLabel)
+    lesion_seg_ids: set[int] = set()
+    for desc in ds.SegmentSequence:
+        seg_id = int(desc.SegmentNumber)
+        seg_lbl = str(getattr(desc, "SegmentLabel", f"Seg_{seg_id}"))
+        label_map[seg_id] = seg_lbl
+        low_lbl = seg_lbl.lower()
+        if "lesion" in low_lbl or "tumor" in low_lbl:
+            lesion_seg_ids.add(seg_id)
 
-    frame_uids = seg.get_source_image_uids() if hasattr(seg, "get_source_image_uids") else []
-    source_uids = [u[2] for u in frame_uids] if frame_uids else []
+    pix = np.asarray(ds.pixel_array)
+    if pix.ndim == 2:
+        pix = pix[None, ...]
 
-    # Decode one segment at a time to avoid allocating a multi-GB 4D array for 25+ vertebrae
-    combined: np.ndarray | None = None
-    for seg_num in segment_numbers:
-        seg_slice = seg.get_pixels_by_source_instance(
-            source_sop_instance_uids=source_uids,
-            segment_numbers=[seg_num],
-            ignore_spatial_locations=True,
+    frames = getattr(ds, "PerFrameFunctionalGroupsSequence", [])
+    if len(frames) != int(pix.shape[0]):
+        raise ValueError(
+            f"Frame count mismatch in {seg_dcm_path}: {len(frames)} metadata vs {pix.shape[0]} pixels"
         )
-        mask_3d = seg_slice[..., 0] > 0
-        if combined is None:
-            combined = np.zeros(mask_3d.shape, dtype=np.uint16)
-        combined[mask_3d] = np.uint16(seg_num)
-        del seg_slice, mask_3d
 
-    if combined is None:
+    row_cos, col_cos, slice_norm, dx, dy, fallback_dz = _extract_dicom_seg_geometry(ds)
+
+    frame_meta: list[tuple[int, int, np.ndarray, float]] = []
+    slice_map: dict[float, np.ndarray] = {}
+    for f_idx, fg in enumerate(frames):
+        seg_num = int(fg.SegmentIdentificationSequence[0].ReferencedSegmentNumber)
+        ipp = np.array([float(v) for v in fg.PlanePositionSequence[0].ImagePositionPatient], dtype=np.float64)
+        proj = float(np.dot(ipp, slice_norm))
+        proj_key = round(proj, 3)
+        if proj_key not in slice_map:
+            slice_map[proj_key] = ipp
+        frame_meta.append((f_idx, seg_num, ipp, proj))
+
+    if not frame_meta:
         raise ValueError(f"No segments decoded from DICOM-SEG: {seg_dcm_path}")
 
+    sorted_keys = sorted(slice_map.keys())
+    proj_min = float(sorted_keys[0])
+    ipp_0 = slice_map[sorted_keys[0]]
+
+    if len(sorted_keys) > 1:
+        diffs = np.diff(np.array(sorted_keys, dtype=np.float64))
+        pos_diffs = diffs[diffs > 1e-3]
+        if pos_diffs.size > 0:
+            min_step = float(np.min(pos_diffs))
+            unit_steps = pos_diffs[pos_diffs <= min_step * 1.25]
+            inferred_dz = float(np.median(unit_steps))
+            if fallback_dz is not None and abs(fallback_dz - inferred_dz) <= 0.15:
+                dz = fallback_dz
+            else:
+                dz = inferred_dz
+        else:
+            dz = fallback_dz or 1.0
+    else:
+        dz = fallback_dz or 1.0
+
+    n_z = max(1, int(round((float(sorted_keys[-1]) - proj_min) / dz)) + 1)
+    _, rows_h, cols_w = pix.shape
+    combined = np.zeros((n_z, rows_h, cols_w), dtype=np.uint16)
+
+    # Write structural bone/canal/sacrum segments first, then lesions only on uncovered voxels
+    for pass_lesions in (False, True):
+        for f_idx, seg_num, _, proj in frame_meta:
+            is_lesion = seg_num in lesion_seg_ids
+            if is_lesion != pass_lesions:
+                continue
+            k = int(np.clip(round((proj - proj_min) / dz), 0, n_z - 1))
+            m2d = pix[f_idx] > 0
+            if not np.any(m2d):
+                continue
+            if pass_lesions:
+                combined[k][m2d & (combined[k] == 0)] = np.uint16(seg_num)
+            else:
+                combined[k][m2d] = np.uint16(seg_num)
+
+    del pix
     seg_sitk = sitk.GetImageFromArray(combined)
-    # Resample onto the standardized reference grid using nearest-neighbor
-    seg_sitk.SetSpacing(ref_img.GetSpacing())
-    seg_sitk.SetOrigin(ref_img.GetOrigin())
-    seg_sitk.SetDirection(ref_img.GetDirection())
-    if seg_sitk.GetSize() != ref_img.GetSize():
-        seg_sitk = sitk.Resample(
-            seg_sitk,
-            ref_img,
-            sitk.Transform(),
-            sitk.sitkNearestNeighbor,
-            0,
-            sitk.sitkUInt16,
+    seg_sitk.SetOrigin((float(ipp_0[0]), float(ipp_0[1]), float(ipp_0[2])))
+    seg_sitk.SetSpacing((float(dx), float(dy), float(dz)))
+    seg_sitk.SetDirection(
+        (
+            float(row_cos[0]),
+            float(col_cos[0]),
+            float(slice_norm[0]),
+            float(row_cos[1]),
+            float(col_cos[1]),
+            float(slice_norm[1]),
+            float(row_cos[2]),
+            float(col_cos[2]),
+            float(slice_norm[2]),
         )
+    )
+
+    seg_resampled = sitk.Resample(
+        seg_sitk,
+        ref_img,
+        sitk.Transform(),
+        sitk.sitkNearestNeighbor,
+        0,
+        sitk.sitkUInt16,
+    )
 
     out_mask_nii.parent.mkdir(parents=True, exist_ok=True)
-    sitk.WriteImage(seg_sitk, str(out_mask_nii), useCompression=True)
+    sitk.WriteImage(seg_resampled, str(out_mask_nii), useCompression=True)
     _write_sidecar(
         out_mask_nii.with_suffix("").with_suffix(".json"),
         {"source_seg": str(seg_dcm_path), "segments": label_map},
@@ -351,7 +448,9 @@ def convert_dicom_seg_to_nifti(
     return {
         "status": "converted",
         "mask_nii": str(out_mask_nii),
-        "segment_count": len(segment_numbers),
+        "segment_count": len(label_map),
+        "native_spacing": [round(dx, 4), round(dy, 4), round(dz, 4)],
+        "native_slices": n_z,
     }
 
 

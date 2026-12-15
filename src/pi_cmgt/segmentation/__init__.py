@@ -9,6 +9,7 @@ __all__ = [
     "harmonize_spider_mask",
     "harmonize_spine_mets_seg_mask",
     "merge_sacrum_and_canal",
+    "repair_spine_mets_masks",
     "require_cuda",
     "run_totalsegmentator_completion",
     "select_representative_volumes",
@@ -28,6 +29,7 @@ from .label_harmonization import (
 )
 from .metrics import compute_segmentation_metrics
 from .totalseg_runner import (
+    repair_spine_mets_masks,
     run_totalsegmentator_completion,
     select_representative_volumes,
 )

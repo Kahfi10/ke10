@@ -314,3 +314,112 @@ def run_totalsegmentator_completion(
         "failed": failed,
         "harmonized_manifest_csv": str(out_manifest),
     }
+
+
+def repair_spine_mets_masks(data_root: Path) -> dict[str, Any]:
+    """Re-align Spine-Mets-CT-SEG DICOM-SEG masks via true physical LPS->RAS geometry.
+
+    Preserves existing TotalSegmentator canal (2) and sacrum (3) labels in
+    harmonized_masks/ while replacing the misaligned vertebral body mask (1) and
+    clearing only Spine-Mets .npz crop caches so SPIDER / TotalSegmentator stay intact.
+    """
+    import json
+    from pi_cmgt.preprocessing.volume_ops import convert_dicom_seg_to_nifti
+
+    data_root = Path(data_root)
+    prep_root = data_root / "preprocessed"
+    clean_csv = prep_root / "preprocessed_manifest_clean.csv"
+    if not clean_csv.exists():
+        raise FileNotFoundError(f"Clean manifest not found: {clean_csv}")
+
+    man_df = pd.read_csv(clean_csv)
+    sm_df = man_df[man_df["dataset"] == "spine_mets_ct_seg"].copy()
+    if sm_df.empty:
+        return {"repaired": 0, "skipped": 0, "old_mean_ct": None, "new_mean_ct": None}
+
+    harm_dir = prep_root / "harmonized_masks" / "spine_mets_ct_seg"
+    crop_cache_dir = prep_root / "seg_crop_cache"
+
+    repaired = 0
+    old_means: list[float] = []
+    new_means: list[float] = []
+
+    for _, row in tqdm(sm_df.iterrows(), total=len(sm_df), desc="Repairing Spine-Mets SEG", unit="vol"):
+        pid = str(row["patient_id"])
+        suid = str(row["series_uid"])
+        img_nii = Path(str(row["image_nii_path"]))
+        base_mask_str = str(row.get("mask_nii_path", "") or "").strip()
+        if not base_mask_str:
+            continue
+        base_mask_nii = Path(base_mask_str)
+        sidecar = base_mask_nii.with_suffix("").with_suffix(".json")
+        seg_dcm_path = ""
+        if sidecar.exists():
+            try:
+                seg_dcm_path = str(json.loads(sidecar.read_text(encoding="utf-8")).get("source_seg", ""))
+            except Exception:
+                seg_dcm_path = ""
+        if not seg_dcm_path or not Path(seg_dcm_path).exists():
+            raw_pid = pid.replace("SPINE_METS_CT_SEG_", "", 1)
+            candidates = sorted((data_root / "raw" / "spine_mets_ct_seg").glob(f"{raw_pid}/**/SEG*/*.dcm"))
+            if not candidates:
+                candidates = sorted((data_root / "raw" / "spine_mets_ct_seg").glob(f"{raw_pid}/**/*.dcm"))
+                candidates = [c for c in candidates if "SEG" in str(c).upper()]
+            if candidates:
+                seg_dcm_path = str(candidates[0])
+        if not seg_dcm_path or not Path(seg_dcm_path).exists():
+            logger.warning("Missing source DICOM-SEG for %s; skipping repair", pid)
+            continue
+
+        img_obj = nib.load(str(img_nii))
+        img_arr = np.asarray(img_obj.get_fdata(dtype=np.float32), dtype=np.float32)
+
+        if base_mask_nii.exists():
+            old_arr = np.asarray(nib.load(str(base_mask_nii)).get_fdata(dtype=np.float32)) > 0
+            if np.any(old_arr):
+                old_means.append(float(np.mean(img_arr[old_arr])))
+
+        convert_dicom_seg_to_nifti(
+            seg_dcm_path=Path(seg_dcm_path),
+            ref_image_nii=img_nii,
+            out_mask_nii=base_mask_nii,
+            overwrite=True,
+        )
+
+        new_raw_arr = np.asarray(nib.load(str(base_mask_nii)).get_fdata(dtype=np.float32), dtype=np.int32)
+        new_base_canon = harmonize_spine_mets_seg_mask(new_raw_arr, sidecar)
+        vert_mask = new_base_canon == 1
+        if np.any(vert_mask):
+            new_means.append(float(np.mean(img_arr[vert_mask])))
+
+        harm_mask_nii = harm_dir / f"{pid}__{suid}__canonical_mask.nii.gz"
+        if harm_mask_nii.exists():
+            old_harm = np.asarray(nib.load(str(harm_mask_nii)).get_fdata(dtype=np.float32), dtype=np.int32)
+            ts_existing = np.zeros_like(old_harm, dtype=np.uint8)
+            ts_existing[old_harm == 2] = 2
+            ts_existing[old_harm == 3] = 3
+            merged = merge_sacrum_and_canal(
+                new_base_canon,
+                ts_existing,
+                fill_vertebra_if_missing=False,
+            )
+            nib.save(nib.Nifti1Image(merged.astype(np.uint8), img_obj.affine), str(harm_mask_nii))
+
+        npz_path = crop_cache_dir / f"{pid}__{suid}.npz"
+        if npz_path.exists():
+            npz_path.unlink()
+        repaired += 1
+
+    old_mean = round(float(np.mean(old_means)), 4) if old_means else None
+    new_mean = round(float(np.mean(new_means)), 4) if new_means else None
+    logger.info(
+        "Spine-Mets alignment repaired (%d vols) | mean CT intensity in bone mask: %s -> %s",
+        repaired,
+        old_mean,
+        new_mean,
+    )
+    return {
+        "repaired": repaired,
+        "old_mean_ct": old_mean,
+        "new_mean_ct": new_mean,
+    }

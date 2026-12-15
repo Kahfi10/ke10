@@ -41,9 +41,9 @@ def require_cuda(*, allow_cpu: bool = False) -> str:
 def build_segmentation_model(
     arch: str = "swinunetr",
     *,
-    in_channels: int = 1,
+    in_channels: int = 2,
     out_channels: int = 4,
-    patch_size: tuple[int, int, int] = (64, 64, 64),
+    patch_size: tuple[int, int, int] = (96, 96, 96),
 ) -> Any:
     """Instantiate a VRAM-efficient 3D MONAI segmentation network."""
     from monai.networks.nets import SegResNet, SwinUNETR  # type: ignore[import-not-found]
@@ -176,9 +176,84 @@ def fast_multiclass_dice(
     return float(np.mean(scores)) if scores else 0.0
 
 
+def _to_two_channel(img_arr: np.ndarray, *, is_ct: bool) -> np.ndarray:
+    """Split normalized intensity into modality-disentangled [CT, MRI] channels."""
+    arr = np.asarray(img_arr, dtype=np.float32)
+    out = np.zeros((2, *arr.shape), dtype=np.float32)
+    out[0 if is_ct else 1] = arr
+    return out
+
+
+def _pad_to_min_shape(
+    img_np: np.ndarray,
+    lbl_np: np.ndarray | None,
+    min_shape: tuple[int, int, int],
+) -> tuple[np.ndarray, np.ndarray | None, tuple[slice, slice, slice]]:
+    """Pad 3D array symmetrically up to min_shape and return unpad slices."""
+    pad_widths: list[tuple[int, int]] = []
+    unpad_slices: list[slice] = []
+    for axis in range(3):
+        dim = int(img_np.shape[axis])
+        deficit = max(0, int(min_shape[axis]) - dim)
+        before = deficit // 2
+        after = deficit - before
+        pad_widths.append((before, after))
+        unpad_slices.append(slice(before, before + dim))
+
+    if any(b > 0 or a > 0 for b, a in pad_widths):
+        img_out = np.pad(img_np, pad_widths, mode="constant", constant_values=0.0)
+        lbl_out = (
+            np.pad(lbl_np, pad_widths, mode="constant", constant_values=0)
+            if lbl_np is not None
+            else None
+        )
+    else:
+        img_out = img_np
+        lbl_out = lbl_np
+    return img_out, lbl_out, (unpad_slices[0], unpad_slices[1], unpad_slices[2])
+
+
+def clean_predicted_mask(
+    pred_mask: np.ndarray,
+    *,
+    min_sizes: dict[int, int] | None = None,
+) -> np.ndarray:
+    """Remove small disconnected speckle components per anatomical class."""
+    from scipy.ndimage import label as cc_label
+
+    thresholds = min_sizes or {1: 32, 2: 16, 3: 250}
+    out = np.asarray(pred_mask, dtype=np.int32).copy()
+    for cid, min_vox in thresholds.items():
+        cls_mask = out == cid
+        if not np.any(cls_mask):
+            continue
+        labeled, n_comp = cc_label(cls_mask)
+        if n_comp <= 0:
+            continue
+        counts = np.bincount(labeled.ravel())
+        small_ids = np.flatnonzero(counts < min_vox)
+        small_ids = small_ids[small_ids > 0]
+        if small_ids.size > 0:
+            remove_mask = np.isin(labeled, small_ids)
+            out[remove_mask] = 0
+    return out
+
+
 def _load_crop_sample(npz_path: str) -> tuple[np.ndarray, np.ndarray]:
     with np.load(npz_path) as data:
         return data["image"].astype(np.float32, copy=False), data["label"].astype(np.uint8, copy=False)
+
+
+def _precompute_fg_coords(label: np.ndarray) -> dict[int, np.ndarray]:
+    """Index foreground coordinates per class once per volume (strided for large scans)."""
+    coords_by_cls: dict[int, np.ndarray] = {}
+    for cid in (1, 2, 3):
+        c_pts = np.argwhere(label == cid)
+        if len(c_pts) > 4096:
+            c_pts = c_pts[:: max(1, len(c_pts) // 2048)]
+        if len(c_pts) > 0:
+            coords_by_cls[cid] = c_pts
+    return coords_by_cls
 
 
 def _sample_pos_neg_patch(
@@ -187,61 +262,92 @@ def _sample_pos_neg_patch(
     patch_size: tuple[int, int, int],
     rng: np.random.Generator,
     *,
-    pos_prob: float = 0.75,
+    is_ct: bool = False,
+    fg_by_cls: dict[int, np.ndarray] | None = None,
+    pos_prob: float = 0.90,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Sample one 3D patch (C=1, X, Y, Z) biased toward spine/canal/sacrum foreground."""
-    shape = image.shape
+    """Sample one class-balanced 2-channel 3D patch (2, X, Y, Z) biased toward Sacrum/Canal/Vertebra."""
+    img_pad, lbl_pad, _ = _pad_to_min_shape(image, label, patch_size)
+    assert lbl_pad is not None
+    shape = img_pad.shape
     pz, py, px = patch_size
     max_z = max(0, shape[0] - pz)
     max_y = max(0, shape[1] - py)
     max_x = max(0, shape[2] - px)
 
-    fg_coords = np.argwhere(label > 0)
-    if len(fg_coords) > 0 and rng.random() < pos_prob:
-        center = fg_coords[int(rng.integers(0, len(fg_coords)))]
-        z0 = int(np.clip(center[0] - pz // 2 + int(rng.integers(-8, 9)), 0, max_z))
-        y0 = int(np.clip(center[1] - py // 2 + int(rng.integers(-8, 9)), 0, max_y))
-        x0 = int(np.clip(center[2] - px // 2 + int(rng.integers(-8, 9)), 0, max_x))
+    if fg_by_cls is None:
+        fg_by_cls = _precompute_fg_coords(lbl_pad)
+    else:
+        # Compute coordinate shift if _pad_to_min_shape padded the volume
+        pad_shift = np.array(
+            [(img_pad.shape[a] - image.shape[a]) // 2 for a in range(3)],
+            dtype=np.int64,
+        )
+        if np.any(pad_shift > 0):
+            fg_by_cls = {k: v + pad_shift for k, v in fg_by_cls.items()}
+
+    base_weights = {3: 0.38, 2: 0.27, 1: 0.35}
+    avail = [c for c in (3, 2, 1) if c in fg_by_cls and len(fg_by_cls[c]) > 0]
+
+    if avail and rng.random() < pos_prob:
+        probs = np.array([base_weights[c] for c in avail], dtype=np.float64)
+        probs /= probs.sum()
+        chosen_cls = int(rng.choice(avail, p=probs))
+        pts = fg_by_cls[chosen_cls]
+        center = pts[int(rng.integers(0, len(pts)))]
+        z0 = int(np.clip(center[0] - pz // 2 + int(rng.integers(-12, 13)), 0, max_z))
+        y0 = int(np.clip(center[1] - py // 2 + int(rng.integers(-12, 13)), 0, max_y))
+        x0 = int(np.clip(center[2] - px // 2 + int(rng.integers(-12, 13)), 0, max_x))
     else:
         z0 = int(rng.integers(0, max_z + 1)) if max_z > 0 else 0
         y0 = int(rng.integers(0, max_y + 1)) if max_y > 0 else 0
         x0 = int(rng.integers(0, max_x + 1)) if max_x > 0 else 0
 
-    p_img = image[z0 : z0 + pz, y0 : y0 + py, x0 : x0 + px]
-    p_lbl = label[z0 : z0 + pz, y0 : y0 + py, x0 : x0 + px]
+    p_img = img_pad[z0 : z0 + pz, y0 : y0 + py, x0 : x0 + px]
+    p_lbl = lbl_pad[z0 : z0 + pz, y0 : y0 + py, x0 : x0 + px]
 
-    # Lightweight random axis flip & intensity scale augmentation
+    # Lightweight flip & intensity augmentation
     if rng.random() < 0.5:
         p_img = p_img[::-1].copy()
         p_lbl = p_lbl[::-1].copy()
     if rng.random() < 0.3:
+        p_img = p_img[:, ::-1].copy()
+        p_lbl = p_lbl[:, ::-1].copy()
+    if rng.random() < 0.35:
         scale = float(rng.uniform(0.9, 1.1))
         p_img = p_img * scale
 
-    return p_img[None, ...], p_lbl[None, ...]
+    return _to_two_channel(p_img, is_ct=is_ct), p_lbl[None, ...]
 
 
 def _predict_crop_volume(
     model: Any,
     img_np: np.ndarray,
     *,
+    is_ct: bool,
     device: str,
     patch_size: tuple[int, int, int],
     use_amp: bool,
+    overlap: float = 0.25,
+    blend_mode: str = "constant",
+    apply_cleanup: bool = False,
 ) -> np.ndarray:
     import torch
     from monai.inferers import sliding_window_inference  # type: ignore[import-not-found]
 
-    tensor_in = torch.from_numpy(img_np[None, None, ...]).to(device)
+    img_pad, _, unpad_slc = _pad_to_min_shape(img_np, None, patch_size)
+    two_ch = _to_two_channel(img_pad, is_ct=is_ct)
+    tensor_in = torch.from_numpy(two_ch[None, ...]).to(device)
     with torch.no_grad():
         if use_amp and device == "cuda":
             with torch.amp.autocast("cuda", dtype=torch.bfloat16):
                 logits = sliding_window_inference(
                     tensor_in,
                     roi_size=patch_size,
-                    sw_batch_size=2,
+                    sw_batch_size=1,
                     predictor=model,
-                    overlap=0.25,
+                    overlap=overlap,
+                    mode=blend_mode,
                     sw_device=device,
                     device="cpu",
                 )
@@ -249,14 +355,18 @@ def _predict_crop_volume(
             logits = sliding_window_inference(
                 tensor_in,
                 roi_size=patch_size,
-                sw_batch_size=2,
+                sw_batch_size=1,
                 predictor=model,
-                overlap=0.25,
+                overlap=overlap,
+                mode=blend_mode,
                 sw_device=device,
                 device="cpu",
             )
     pred = torch.argmax(logits, dim=1)[0].cpu().numpy().astype(np.int32)
+    pred = pred[unpad_slc]
     del tensor_in, logits
+    if apply_cleanup:
+        pred = clean_predicted_mask(pred)
     return pred
 
 
@@ -272,8 +382,17 @@ def _evaluate_records_fast_dice(
     dices: list[float] = []
     for rec in records:
         img_np, lbl_np = _load_crop_sample(rec["npz_path"])
+        is_ct = str(rec.get("dataset", "")) == "spine_mets_ct_seg"
         pred = _predict_crop_volume(
-            model, img_np, device=device, patch_size=patch_size, use_amp=use_amp
+            model,
+            img_np,
+            is_ct=is_ct,
+            device=device,
+            patch_size=patch_size,
+            use_amp=use_amp,
+            overlap=0.25,
+            blend_mode="constant",
+            apply_cleanup=True,
         )
         dices.append(fast_multiclass_dice(pred, lbl_np))
     return float(np.mean(dices)) if dices else 0.0
@@ -291,8 +410,17 @@ def _evaluate_records_full_metrics(
     rows: list[dict[str, Any]] = []
     for rec in records:
         img_np, lbl_np = _load_crop_sample(rec["npz_path"])
+        is_ct = str(rec.get("dataset", "")) == "spine_mets_ct_seg"
         pred = _predict_crop_volume(
-            model, img_np, device=device, patch_size=patch_size, use_amp=use_amp
+            model,
+            img_np,
+            is_ct=is_ct,
+            device=device,
+            patch_size=patch_size,
+            use_amp=use_amp,
+            overlap=0.5,
+            blend_mode="gaussian",
+            apply_cleanup=True,
         )
         m = compute_segmentation_metrics(pred, lbl_np.astype(np.int32))
         rows.append(
@@ -316,7 +444,11 @@ def _evaluate_records_full_metrics(
     return rows
 
 
-def _summarize_table2(per_sample_df: pd.DataFrame) -> pd.DataFrame:
+def _summarize_table2(
+    per_sample_df: pd.DataFrame,
+    *,
+    by_dataset: bool = False,
+) -> pd.DataFrame:
     """Aggregate per-patient metrics into publication-ready Table 2 (mean ± std)."""
     if per_sample_df.empty:
         return pd.DataFrame()
@@ -328,11 +460,16 @@ def _summarize_table2(per_sample_df: pd.DataFrame) -> pd.DataFrame:
         ("Sacrum (S1)", "sacrum_dsc", "sacrum_nsd", "sacrum_hd95_mm"),
         ("Macro Mean", "mean_dsc", "mean_nsd", "mean_hd95_mm"),
     ]
-    for split_name, grp in per_sample_df.groupby("eval_split"):
+    group_cols = ["eval_split", "dataset"] if by_dataset else ["eval_split"]
+    for keys, grp in per_sample_df.groupby(group_cols):
+        split_name = str(keys[0]) if by_dataset else str(keys)
+        ds_name = str(keys[1]) if by_dataset else None
         for struct_name, c_dsc, c_nsd, c_hd in metric_cols:
-            summary_rows.append(
+            row_dict: dict[str, Any] = {"split": split_name}
+            if ds_name is not None:
+                row_dict["dataset"] = ds_name
+            row_dict.update(
                 {
-                    "split": str(split_name),
                     "structure": struct_name,
                     "n_samples": int(grp[c_dsc].notna().sum()),
                     "dsc_mean": round(float(grp[c_dsc].mean(skipna=True)), 4)
@@ -355,6 +492,7 @@ def _summarize_table2(per_sample_df: pd.DataFrame) -> pd.DataFrame:
                     else 0.0,
                 }
             )
+            summary_rows.append(row_dict)
     return pd.DataFrame(summary_rows)
 
 
@@ -363,13 +501,13 @@ def train_and_evaluate_segmentation(
     *,
     arch: str = "swinunetr",
     folds: list[int] | None = None,
-    max_epochs: int = 25,
-    lr: float = 3e-4,
-    patch_size: tuple[int, int, int] = (64, 64, 64),
+    max_epochs: int = 40,
+    lr: float = 5e-4,
+    patch_size: tuple[int, int, int] = (96, 96, 96),
     allow_cpu: bool = False,
     overwrite: bool = False,
 ) -> dict[str, Any]:
-    """Train 5-fold 3D segmentation backbone on pre-cropped spine ROIs and export Table 2."""
+    """Train 5-fold 2-channel 3D segmentation backbone on pre-cropped spine ROIs and export Table 2."""
     import torch
     from monai.losses import DiceCELoss  # type: ignore[import-not-found]
 
@@ -464,9 +602,18 @@ def train_and_evaluate_segmentation(
         rng = np.random.default_rng(42 + fold_id)
         torch.manual_seed(42 + fold_id)
         model = build_segmentation_model(
-            arch=arch, out_channels=len(CANONICAL_LABELS), patch_size=patch_size
+            arch=arch,
+            in_channels=2,
+            out_channels=len(CANONICAL_LABELS),
+            patch_size=patch_size,
         ).to(device)
-        loss_fn = DiceCELoss(to_onehot_y=True, softmax=True)
+        sig_loss = inspect.signature(DiceCELoss.__init__)
+        loss_kwargs: dict[str, Any] = {"to_onehot_y": True, "softmax": True}
+        if "weight" in sig_loss.parameters:
+            loss_kwargs["weight"] = torch.tensor(
+                [0.2, 1.0, 1.3, 1.8], dtype=torch.float32, device=device
+            )
+        loss_fn = DiceCELoss(**loss_kwargs)
         optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-5)
         scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, max_epochs))
 
@@ -476,10 +623,14 @@ def train_and_evaluate_segmentation(
             else None
         )
         best_val_dsc = -1.0
-        eval_interval = max(1, min(5, max_epochs))
+        eval_interval = max(1, min(10, max_epochs))
+
+        # Balance CT (~44 scans) vs MRI (~175 scans) by repeating CT twice per training epoch
+        ct_recs = [r for r in train_records if str(r.get("dataset", "")) == "spine_mets_ct_seg"]
+        epoch_pool = train_records + ct_recs
 
         print(
-            f"[Fold {fold_id}] Starting {arch} on pre-cropped ROIs: train={len(train_records)}, val={len(val_records)}, patch={patch_size}",
+            f"[Fold {fold_id}] Starting 2-ch {arch} on pre-cropped ROIs: epoch_scans={len(epoch_pool)} (unique={len(train_records)}), val={len(val_records)}, patch={patch_size}",
             flush=True,
         )
         if use_amp:
@@ -487,16 +638,25 @@ def train_and_evaluate_segmentation(
 
         for epoch in range(1, max_epochs + 1):
             model.train()
-            order = rng.permutation(len(train_records))
+            order = rng.permutation(len(epoch_pool))
             epoch_loss = 0.0
             step_cnt = 0
             optimizer.zero_grad(set_to_none=True)
 
             for idx_pos, rec_idx in enumerate(order, start=1):
-                rec = train_records[int(rec_idx)]
+                rec = epoch_pool[int(rec_idx)]
                 img_np, lbl_np = _load_crop_sample(rec["npz_path"])
+                is_ct = str(rec.get("dataset", "")) == "spine_mets_ct_seg"
+                fg_by_cls = _precompute_fg_coords(lbl_np)
                 for _ in range(patches_per_scan):
-                    p_img, p_lbl = _sample_pos_neg_patch(img_np, lbl_np, patch_size, rng)
+                    p_img, p_lbl = _sample_pos_neg_patch(
+                        img_np,
+                        lbl_np,
+                        patch_size,
+                        rng,
+                        is_ct=is_ct,
+                        fg_by_cls=fg_by_cls,
+                    )
                     imgs = torch.from_numpy(p_img[None, ...]).to(device)
                     lbls = torch.from_numpy(p_lbl[None, ...]).to(device).long().clamp(0, max_label_id)
                     if use_amp:
@@ -602,7 +762,10 @@ def train_and_evaluate_segmentation(
     holdout_records = crop_df[crop_df["patient_id"].isin(holdout_pids)].to_dict(orient="records")
     if holdout_records and best_fold_ckpt is not None and best_fold_ckpt.exists():
         model = build_segmentation_model(
-            arch=arch, out_channels=len(CANONICAL_LABELS), patch_size=patch_size
+            arch=arch,
+            in_channels=2,
+            out_channels=len(CANONICAL_LABELS),
+            patch_size=patch_size,
         ).to(device)
         model.load_state_dict(torch.load(best_fold_ckpt, map_location=device, weights_only=True))
         holdout_rows = _evaluate_records_full_metrics(
@@ -618,8 +781,13 @@ def train_and_evaluate_segmentation(
     per_sample_df = pd.DataFrame(all_eval_rows)
     per_sample_df.to_csv(per_fold_csv, index=False)
 
-    table2_df = _summarize_table2(per_sample_df)
+    table2_df = _summarize_table2(per_sample_df, by_dataset=False)
     table2_df.to_csv(t2_csv, index=False)
+
+    ds_table2_df = _summarize_table2(per_sample_df, by_dataset=True)
+    ds_t2_csv = out_dir / "table2_by_dataset_summary.csv"
+    ds_t2_md = out_dir / "table2_by_dataset_summary.md"
+    ds_table2_df.to_csv(ds_t2_csv, index=False)
 
     md_lines = [
         f"# Table 2: 3D Segmentation Performance ({arch})",
@@ -635,6 +803,22 @@ def train_and_evaluate_segmentation(
             f"{row['hd95_mm_mean']:.2f} ± {row['hd95_mm_std']:.2f} |"
         )
     t2_md.write_text("\n".join(md_lines) + "\n", encoding="utf-8")
+
+    if not ds_table2_df.empty:
+        ds_lines = [
+            f"# Table 2 Per-Dataset Breakdown ({arch})",
+            "",
+            "| Split | Dataset | Structure | N | DSC (Mean ± SD) | NSD @2mm (Mean ± SD) | HD95 mm (Mean ± SD) |",
+            "| :--- | :--- | :--- | ---: | :---: | :---: | :---: |",
+        ]
+        for _, row in ds_table2_df.iterrows():
+            ds_lines.append(
+                f"| {row['split']} | {row['dataset']} | {row['structure']} | {int(row['n_samples'])} | "
+                f"{row['dsc_mean']:.4f} ± {row['dsc_std']:.4f} | "
+                f"{row['nsd_mean']:.4f} ± {row['nsd_std']:.4f} | "
+                f"{row['hd95_mm_mean']:.2f} ± {row['hd95_mm_std']:.2f} |"
+            )
+        ds_t2_md.write_text("\n".join(ds_lines) + "\n", encoding="utf-8")
 
     return {
         "arch": arch,

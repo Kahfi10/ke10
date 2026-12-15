@@ -17,6 +17,7 @@ if str(SRC_DIR) not in sys.path:
 from pi_cmgt.config import default_computehub_data_root, load_dataset_config
 from pi_cmgt.radiomics import run_radiomics_extraction_and_selection
 from pi_cmgt.segmentation import (
+    repair_spine_mets_masks,
     require_cuda,
     run_totalsegmentator_completion,
     train_and_evaluate_segmentation,
@@ -55,8 +56,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--epochs",
         type=int,
-        default=25,
-        help="Max training epochs per fold for 3D segmentation (default: 25).",
+        default=40,
+        help="Max training epochs per fold for 3D segmentation (default: 40).",
+    )
+    parser.add_argument(
+        "--repair-spine-mets",
+        action="store_true",
+        help="Re-align Spine-Mets-CT-SEG DICOM-SEG masks via true physical LPS->RAS coordinates before running stages.",
     )
     parser.add_argument(
         "--fast-totalseg",
@@ -102,6 +108,9 @@ def main(argv: list[str] | None = None) -> int:
         "data_root": str(data_root),
         "device": device,
     }
+
+    if args.repair_spine_mets:
+        summary["repair_spine_mets"] = repair_spine_mets_masks(data_root)
 
     if args.stage in ("all", "totalseg"):
         summary["totalsegmentator"] = run_totalsegmentator_completion(

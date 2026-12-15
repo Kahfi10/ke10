@@ -279,6 +279,8 @@ def test_phase2_cli_and_entrypoint_delegation(tmp_path: Path) -> None:
     cli_mod = importlib.import_module("scripts.run_phase2")
 
     with patch.object(job_mod, "ensure_phase2_packages"), patch.object(
+        job_mod, "ensure_phase2_v2_clean_geometry"
+    ), patch.object(
         cli_mod, "main", return_value=0
     ) as mock_cli:
         assert job_mod.run() == 0
@@ -289,7 +291,7 @@ def test_phase2_cli_and_entrypoint_delegation(tmp_path: Path) -> None:
             "--arch",
             "swinunetr",
             "--epochs",
-            "25",
+            "40",
             "--fast-totalseg",
             "--workers",
             "8",
@@ -477,3 +479,183 @@ def test_radiomics_spawn_pool_safety(tmp_path: Path) -> None:
         res = pool.submit(_radiomics_worker, task).result(timeout=30)
     assert len(res) == 1
     assert res[0]["patient_id"] == "SPW1"
+
+
+def test_v2_two_channel_padding_cleanup_and_dicom_seg_geometry(tmp_path: Path) -> None:
+    import sys
+    import types
+    from pi_cmgt.preprocessing.volume_ops import convert_dicom_seg_to_nifti
+    from pi_cmgt.segmentation.backbone_trainer import (
+        _pad_to_min_shape,
+        _precompute_fg_coords,
+        _sample_pos_neg_patch,
+        _to_two_channel,
+        clean_predicted_mask,
+    )
+    from pi_cmgt.segmentation.totalseg_runner import repair_spine_mets_masks
+
+    # 1. Disentangled 2-channel [CT, MRI] encoding + dynamic pad/unpad for small crops
+    small_img = np.ones((48, 60, 70), dtype=np.float32) * 0.7
+    small_lbl = np.zeros((48, 60, 70), dtype=np.uint8)
+    small_lbl[15:30, 20:40, 25:45] = 3
+    two_ct = _to_two_channel(small_img, is_ct=True)
+    two_mr = _to_two_channel(small_img, is_ct=False)
+    assert two_ct.shape == (2, 48, 60, 70)
+    assert float(two_ct[0].sum()) > 0 and float(two_ct[1].sum()) == 0.0
+    assert float(two_mr[1].sum()) > 0 and float(two_mr[0].sum()) == 0.0
+
+    pad_img, pad_lbl, slc = _pad_to_min_shape(small_img, small_lbl, (96, 96, 96))
+    assert pad_img.shape == (96, 96, 96)
+    assert pad_lbl is not None and pad_lbl[slc].shape == small_lbl.shape
+    assert np.array_equal(pad_lbl[slc], small_lbl)
+
+    rng = np.random.default_rng(11)
+    fg_coords = _precompute_fg_coords(small_lbl)
+    p_img, p_lbl = _sample_pos_neg_patch(
+        small_img, small_lbl, (96, 96, 96), rng, is_ct=True, fg_by_cls=fg_coords
+    )
+    assert p_img.shape == (2, 96, 96, 96)
+    assert p_lbl.shape == (1, 96, 96, 96)
+
+    # 2. Speck cleanup strips tiny false sacrum islands while keeping real sacrum
+    noisy_pred = np.zeros((50, 50, 50), dtype=np.int32)
+    noisy_pred[2:4, 2:4, 2:4] = 3  # 8-voxel dust -> removed
+    noisy_pred[20:30, 20:30, 20:30] = 3  # 1000-voxel true sacrum -> preserved
+    cleaned = clean_predicted_mask(noisy_pred)
+    assert int(np.sum(cleaned[:10, :10, :10] == 3)) == 0
+    assert int(np.sum(cleaned[20:30, 20:30, 20:30] == 3)) == 1000
+
+    # 3. Physical DICOM-SEG LPS->RAS conversion preserves ImageOrientationPatient & PixelSpacing
+    seg_arr = np.zeros((4, 8, 8), dtype=np.uint8)
+    seg_arr[1, 2:5, 2:5] = 1
+    seg_arr[2, 2:5, 2:5] = 1
+    seg_arr[3, 1:3, 1:3] = 1
+
+    class _Obj:
+        def __init__(self, **kw):
+            self.__dict__.update(kw)
+
+    frames = []
+    for k, seg_id, z_mm in ((0, 1, 100.0), (1, 1, 98.0), (2, 1, 96.0), (3, 2, 96.0)):
+        frames.append(
+            _Obj(
+                SegmentIdentificationSequence=[_Obj(ReferencedSegmentNumber=seg_id)],
+                PlanePositionSequence=[_Obj(ImagePositionPatient=[-180.0, -50.0, z_mm])],
+            )
+        )
+    fake_ds = _Obj(
+        SegmentSequence=[
+            _Obj(SegmentNumber=1, SegmentLabel="L4"),
+            _Obj(SegmentNumber=2, SegmentLabel="Lesion_L4"),
+        ],
+        pixel_array=seg_arr,
+        PerFrameFunctionalGroupsSequence=frames,
+        SharedFunctionalGroupsSequence=[
+            _Obj(
+                PlaneOrientationSequence=[_Obj(ImageOrientationPatient=[1, 0, 0, 0, -1, 0])],
+                PixelMeasuresSequence=[_Obj(PixelSpacing=[0.75, 0.75], SpacingBetweenSlices=2.0)],
+            )
+        ],
+    )
+    recorded: dict[str, object] = {}
+
+    class _FakeSitkImg:
+        def __init__(self, arr=None):
+            self.arr = arr
+            self.origin = None
+            self.spacing = None
+            self.direction = None
+
+        def SetOrigin(self, o):
+            self.origin = o
+
+        def SetSpacing(self, s):
+            self.spacing = s
+
+        def SetDirection(self, d):
+            self.direction = d
+
+    fake_sitk = types.SimpleNamespace(
+        Transform=lambda: "ID",
+        sitkNearestNeighbor="NN",
+        sitkUInt16="U16",
+        ReadImage=lambda path: _FakeSitkImg(),
+        GetImageFromArray=lambda arr: _FakeSitkImg(arr),
+        Resample=lambda src, ref, *args: recorded.setdefault("resampled", src) or src,
+        WriteImage=lambda img, path, **kw: recorded.setdefault("written", path),
+    )
+    fake_pydicom = types.SimpleNamespace(dcmread=lambda p: fake_ds)
+    with patch.dict(sys.modules, {"pydicom": fake_pydicom}), patch(
+        "pi_cmgt.preprocessing.volume_ops._require_sitk", return_value=fake_sitk
+    ):
+        res = convert_dicom_seg_to_nifti(
+            tmp_path / "seg.dcm", tmp_path / "ref.nii.gz", tmp_path / "out_mask.nii.gz", overwrite=True
+        )
+    assert res["native_spacing"] == [0.75, 0.75, 2.0]
+    src_img = recorded["resampled"]
+    assert src_img.spacing == (0.75, 0.75, 2.0)
+    # Direction columns = [row_cos(1,0,0), col_cos(0,-1,0), slice_norm(0,0,-1)]
+    assert src_img.direction == (1.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, -1.0)
+    assert src_img.origin == (-180.0, -50.0, 100.0)
+
+    # 4. repair_spine_mets_masks updates vertebra (1) while keeping TotalSegmentator (2, 3)
+    dr = tmp_path / "data"
+    prep = dr / "preprocessed"
+    (prep / "spine_mets_ct_seg").mkdir(parents=True)
+    (prep / "harmonized_masks" / "spine_mets_ct_seg").mkdir(parents=True)
+    (prep / "seg_crop_cache").mkdir(parents=True)
+
+    ct_p = prep / "spine_mets_ct_seg" / "ct.nii.gz"
+    ct_vol = np.zeros((20, 20, 20), dtype=np.float32)
+    ct_vol[8:14, 8:14, 8:14] = 0.60
+    nib.save(nib.Nifti1Image(ct_vol, np.eye(4)), str(ct_p))
+
+    base_p = prep / "spine_mets_ct_seg" / "seg.nii.gz"
+    old_base = np.zeros((20, 20, 20), dtype=np.uint8)
+    old_base[1:5, 1:5, 1:5] = 1
+    nib.save(nib.Nifti1Image(old_base, np.eye(4)), str(base_p))
+    (prep / "spine_mets_ct_seg" / "seg.json").write_text(
+        json.dumps({"source_seg": str(tmp_path / "fake.dcm"), "segments": {"1": "L4"}})
+    )
+    (tmp_path / "fake.dcm").write_bytes(b"DCM")
+
+    harm_p = prep / "harmonized_masks" / "spine_mets_ct_seg" / "SPINE_METS_CT_SEG_1__s1__canonical_mask.nii.gz"
+    old_harm = np.zeros((20, 20, 20), dtype=np.uint8)
+    old_harm[1:5, 1:5, 1:5] = 1  # corrupted old vertebra
+    old_harm[15:18, 10:14, 8:14] = 2  # valid TotalSegmentator canal
+    old_harm[8:12, 8:12, 15:19] = 3  # valid TotalSegmentator sacrum
+    nib.save(nib.Nifti1Image(old_harm, np.eye(4)), str(harm_p))
+
+    stale_npz = prep / "seg_crop_cache" / "SPINE_METS_CT_SEG_1__s1.npz"
+    np.savez(stale_npz, image=ct_vol, label=old_harm)
+
+    pd.DataFrame(
+        [
+            {
+                "patient_id": "SPINE_METS_CT_SEG_1",
+                "dataset": "spine_mets_ct_seg",
+                "series_uid": "s1",
+                "image_nii_path": str(ct_p),
+                "mask_nii_path": str(base_p),
+            }
+        ]
+    ).to_csv(prep / "preprocessed_manifest_clean.csv", index=False)
+
+    def _fake_convert(seg_dcm_path, ref_image_nii, out_mask_nii, overwrite=False):
+        new_base = np.zeros((20, 20, 20), dtype=np.uint8)
+        new_base[8:14, 8:14, 8:14] = 1
+        nib.save(nib.Nifti1Image(new_base, np.eye(4)), str(out_mask_nii))
+        return {"status": "converted"}
+
+    with patch("pi_cmgt.preprocessing.volume_ops.convert_dicom_seg_to_nifti", side_effect=_fake_convert):
+        rep_out = repair_spine_mets_masks(dr)
+
+    assert rep_out["repaired"] == 1
+    assert rep_out["old_mean_ct"] == 0.0
+    assert rep_out["new_mean_ct"] == 0.6
+    assert not stale_npz.exists()
+    repaired_harm = np.asarray(nib.load(str(harm_p)).get_fdata(), dtype=np.int32)
+    assert int(np.sum(repaired_harm[1:5, 1:5, 1:5] == 1)) == 0
+    assert int(np.sum(repaired_harm[8:14, 8:14, 8:14] == 1)) > 0
+    assert int(np.sum(repaired_harm == 2)) > 0
+    assert int(np.sum(repaired_harm == 3)) > 0
