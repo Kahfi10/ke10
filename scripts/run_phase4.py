@@ -35,8 +35,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--pi-epochs",
         type=int,
-        default=100,
-        help="Training epochs per fold for Proposed Full PI-CMGT (default: 100).",
+        default=60,
+        help="Training epochs per fold for Proposed Full PI-CMGT (default: 60).",
     )
     parser.add_argument(
         "--vision-epochs",

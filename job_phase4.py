@@ -11,6 +11,7 @@ from __future__ import annotations
 import importlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -48,6 +49,27 @@ def ensure_phase4_packages() -> None:
         )
 
 
+def ensure_phase4_v2_clean_graphs(data_root: Path) -> bool:
+    """One-time Phase 4 v2 migration: rebuild Phase 3 graphs and purge stale v1 Phase 4 artifacts."""
+    out_dir = data_root / "outputs" / "phase4"
+    marker = out_dir / ".phase4_v2_ready"
+    fold0 = data_root / "outputs" / "phase3" / "graphs" / "fold_0_graphs.pt"
+    if marker.exists() or not fold0.exists():
+        return False
+
+    print(
+        "[Phase 4 v2] Rebuilding Phase 3 graphs (per-modality scaling + intra_spine_anomaly) "
+        "and clearing stale v1 Phase 4 checkpoints/outputs...",
+        flush=True,
+    )
+    from pi_cmgt.graph.spine_graph import build_fold_spine_graphs
+
+    build_fold_spine_graphs(data_root, overwrite=True)
+    shutil.rmtree(out_dir, ignore_errors=True)
+    shutil.rmtree(data_root / "checkpoints" / "pi_cmgt", ignore_errors=True)
+    return True
+
+
 def run() -> int:
     """Execute end-to-end Phase 4 PI-CMGT training, 7-model benchmark, XAI, and counterfactuals."""
     ensure_phase4_packages()
@@ -55,9 +77,13 @@ def run() -> int:
     from scripts import run_phase4
 
     data_root = default_computehub_data_root(None)
+    migrated = ensure_phase4_v2_clean_graphs(data_root)
     exit_code = run_phase4.main([])
 
     out_dir = data_root / "outputs" / "phase4"
+    if exit_code == 0 and (migrated or (out_dir / "table4_model_comparison.csv").exists()):
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / ".phase4_v2_ready").write_text("v2\n", encoding="utf-8")
     t4_md = out_dir / "table4_model_comparison.md"
     if t4_md.exists():
         print("\n=== Table 4: 7-Model Benchmark & Ablation Summary ===", flush=True)

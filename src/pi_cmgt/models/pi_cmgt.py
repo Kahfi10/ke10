@@ -145,10 +145,10 @@ class PICMGTNet(nn.Module):
         d_dose: int,
         d_morph: int,
         *,
-        d_model: int = 64,
-        n_heads: int = 4,
+        d_model: int = 32,
+        n_heads: int = 2,
         n_gat_layers: int = 2,
-        dropout: float = 0.30,
+        dropout: float = 0.40,
     ) -> None:
         super().__init__()
         self.d_model = d_model
@@ -231,6 +231,13 @@ class PICMGTNet(nn.Module):
             nn.Dropout(dropout),
             nn.Linear(d_model // 2, 1),
         )
+        # Physics-informed vulnerability-gated strictly monotonic EQD2 response head
+        self.vuln_gate = nn.Sequential(
+            nn.Linear(d_model, max(8, d_model // 2)),
+            nn.GELU(),
+            nn.Linear(max(8, d_model // 2), 2),
+        )
+        self.mono_slope_raw = nn.Parameter(torch.full((2,), -0.5))
 
         # Domain adversarial discriminator (CT vs MRI)
         self.domain_clf = nn.Sequential(
@@ -258,11 +265,35 @@ class PICMGTNet(nn.Module):
         batch_size = int(batch["batch_size"])
         total_nodes = x_rad.size(0)
 
-        # Modality-conditioned encoding of bone radiomics + physics dose-morphology
+        # Modality-conditioned encoding of bone radiomics + scale-invariant spatial dose-morphology.
+        # Global prescription escalation acts strictly through the monotonic EQD2 interaction head below.
+        lin_cols = min(6, x_dose.size(-1))
+        node_mask_col = node_mask.unsqueeze(-1)
+        x_dose_lin = x_dose[:, :lin_cols] * node_mask_col
+        node_counts = torch.zeros((batch_size, 1), device=x_dose.device, dtype=x_dose.dtype)
+        node_counts.index_add_(0, batch_idx, node_mask_col)
+        pat_lin_sum = torch.zeros((batch_size, lin_cols), device=x_dose.device, dtype=x_dose.dtype)
+        pat_lin_sum.index_add_(0, batch_idx, x_dose_lin)
+        pat_lin_mean = pat_lin_sum / node_counts.clamp(min=1.0)
+        rel_lin = (x_dose[:, :lin_cols] - pat_lin_mean[batch_idx]) * node_mask_col
+        rel_sq = torch.zeros((batch_size, 1), device=x_dose.device, dtype=x_dose.dtype)
+        rel_sq.index_add_(0, batch_idx, rel_lin.pow(2).sum(dim=-1, keepdim=True))
+        pat_norm = torch.sqrt(rel_sq + 1e-12).clamp(min=1e-5)
+        rel_lin_normed = rel_lin / pat_norm[batch_idx]
+        if x_dose.size(-1) > lin_cols:
+            pad_zeros = torch.zeros(
+                (total_nodes, x_dose.size(-1) - lin_cols),
+                device=x_dose.device,
+                dtype=x_dose.dtype,
+            )
+            x_dose_spatial = torch.cat([rel_lin_normed, pad_zeros], dim=-1)
+        else:
+            x_dose_spatial = rel_lin_normed
+
         z_ct = self.ct_rad_enc(x_rad)
         z_mr = self.mr_rad_enc(x_rad)
         z_rad = is_ct_node * z_ct + (1.0 - is_ct_node) * z_mr
-        z_dose = self.dose_morph_enc(torch.cat([x_dose, x_morph], dim=-1))
+        z_dose = self.dose_morph_enc(torch.cat([x_dose_spatial, x_morph], dim=-1))
 
         h = self.stem_fuse(torch.cat([z_rad, z_dose], dim=-1))
 
@@ -297,8 +328,26 @@ class PICMGTNet(nn.Module):
         pooled_node_risk = torch.zeros((batch_size, 2), device=x_rad.device, dtype=h_nodes.dtype)
         pooled_node_risk.index_add_(0, batch_idx, node_risk_logits * attn_weights.unsqueeze(-1))
 
-        frag_logit = self.patient_frag_head(z_patient).squeeze(-1) + 0.35 * pooled_node_risk[:, 0]
-        instab_logit = self.patient_instab_head(z_patient).squeeze(-1) + 0.35 * pooled_node_risk[:, 1]
+        # Strictly monotonic physics-informed EQD2 dose-response modulated by anatomy vulnerability
+        eqd2_slice = x_dose[:, 8:12] if x_dose.size(-1) >= 12 else x_dose
+        eqd2_node = eqd2_slice.mean(dim=-1) * node_mask
+        eqd2_sum = torch.zeros((batch_size,), device=x_dose.device, dtype=x_dose.dtype)
+        eqd2_sum.index_add_(0, batch_idx, eqd2_node)
+        eqd2_pat = eqd2_sum / node_counts.squeeze(-1).clamp(min=1.0)
+        mono_slopes = F.softplus(self.mono_slope_raw) + 0.05
+        vuln_weights = torch.sigmoid(self.vuln_gate(z_patient))
+        dose_response = mono_slopes.unsqueeze(0) * vuln_weights * eqd2_pat.unsqueeze(-1)
+
+        frag_logit = (
+            self.patient_frag_head(z_patient).squeeze(-1)
+            + 0.35 * pooled_node_risk[:, 0]
+            + dose_response[:, 0]
+        )
+        instab_logit = (
+            self.patient_instab_head(z_patient).squeeze(-1)
+            + 0.35 * pooled_node_risk[:, 1]
+            + dose_response[:, 1]
+        )
 
         domain_logits = self.domain_clf(grad_reverse(z_patient, lambd=grl_lambda))
 
@@ -391,8 +440,8 @@ def compute_focal_bce_loss(
     targets: torch.Tensor,
     *,
     pos_weight: float = 1.0,
-    gamma: float = 0.5,
-    label_smoothing: float = 0.02,
+    gamma: float = 0.0,
+    label_smoothing: float = 0.08,
 ) -> torch.Tensor:
     """Compute smoothed class-balanced focal binary cross-entropy loss."""
     smooth_t = targets * (1.0 - label_smoothing) + 0.5 * label_smoothing

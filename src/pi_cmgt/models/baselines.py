@@ -11,6 +11,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from sklearn.ensemble import GradientBoostingClassifier, RandomForestClassifier
+from sklearn.feature_selection import SelectKBest, VarianceThreshold, f_classif
 from sklearn.linear_model import LogisticRegression
 from sklearn.preprocessing import StandardScaler
 
@@ -68,30 +69,58 @@ def _fit_predict_tabular_binary(
     X_val_s = scaler.transform(X_val) if len(X_val) > 0 else np.empty((0, X_tr.shape[1]))
     X_ho_s = scaler.transform(X_ho) if len(X_ho) > 0 else np.empty((0, X_tr.shape[1]))
 
+    # Remove constant columns and apply strict in-fold univariate top-k selection for small N
+    vt = VarianceThreshold(threshold=1e-8)
+    try:
+        X_tr_v = vt.fit_transform(X_tr_s)
+        X_val_v = vt.transform(X_val_s) if len(X_val_s) > 0 else np.empty((0, X_tr_v.shape[1]))
+        X_ho_v = vt.transform(X_ho_s) if len(X_ho_s) > 0 else np.empty((0, X_tr_v.shape[1]))
+    except ValueError:
+        const_p = float(np.mean(y_tr))
+        return (
+            np.full(len(X_val), const_p, dtype=np.float64),
+            np.full(len(X_ho), const_p, dtype=np.float64),
+        )
+
+    k_best = min(12, int(X_tr_v.shape[1]))
+    if X_tr_v.shape[1] > k_best:
+        selector = SelectKBest(f_classif, k=k_best)
+        X_tr_v = np.nan_to_num(selector.fit_transform(X_tr_v, y_tr), nan=0.0, posinf=0.0, neginf=0.0)
+        X_val_v = (
+            np.nan_to_num(selector.transform(X_val_v), nan=0.0, posinf=0.0, neginf=0.0)
+            if len(X_val_v) > 0
+            else np.empty((0, k_best))
+        )
+        X_ho_v = (
+            np.nan_to_num(selector.transform(X_ho_v), nan=0.0, posinf=0.0, neginf=0.0)
+            if len(X_ho_v) > 0
+            else np.empty((0, k_best))
+        )
+
     if kind == "logreg":
-        clf = LogisticRegression(C=0.5, max_iter=1000, class_weight="balanced", random_state=seed)
-        clf.fit(X_tr_s, y_tr)
-        p_val = clf.predict_proba(X_val_s)[:, 1] if len(X_val_s) > 0 else np.empty(0)
-        p_ho = clf.predict_proba(X_ho_s)[:, 1] if len(X_ho_s) > 0 else np.empty(0)
+        clf = LogisticRegression(C=0.2, max_iter=1000, class_weight="balanced", random_state=seed)
+        clf.fit(X_tr_v, y_tr)
+        p_val = clf.predict_proba(X_val_v)[:, 1] if len(X_val_v) > 0 else np.empty(0)
+        p_ho = clf.predict_proba(X_ho_v)[:, 1] if len(X_ho_v) > 0 else np.empty(0)
         return p_val, p_ho
 
-    # Regularized Tabular ensemble (low-depth GBDT + shallow RF for small clinical N)
+    # Regularized Tabular ensemble (stump GBDT + shallow RF for small clinical N)
     gb = GradientBoostingClassifier(
-        n_estimators=70, max_depth=2, learning_rate=0.05, subsample=0.8, random_state=seed
+        n_estimators=40, max_depth=1, learning_rate=0.05, subsample=0.8, random_state=seed
     )
     rf = RandomForestClassifier(
-        n_estimators=120, max_depth=4, min_samples_leaf=2, class_weight="balanced", random_state=seed
+        n_estimators=80, max_depth=3, min_samples_leaf=3, class_weight="balanced", random_state=seed
     )
-    gb.fit(X_tr_s, y_tr)
-    rf.fit(X_tr_s, y_tr)
+    gb.fit(X_tr_v, y_tr)
+    rf.fit(X_tr_v, y_tr)
     p_val = (
-        0.5 * gb.predict_proba(X_val_s)[:, 1] + 0.5 * rf.predict_proba(X_val_s)[:, 1]
-        if len(X_val_s) > 0
+        0.5 * gb.predict_proba(X_val_v)[:, 1] + 0.5 * rf.predict_proba(X_val_v)[:, 1]
+        if len(X_val_v) > 0
         else np.empty(0)
     )
     p_ho = (
-        0.5 * gb.predict_proba(X_ho_s)[:, 1] + 0.5 * rf.predict_proba(X_ho_s)[:, 1]
-        if len(X_ho_s) > 0
+        0.5 * gb.predict_proba(X_ho_v)[:, 1] + 0.5 * rf.predict_proba(X_ho_v)[:, 1]
+        if len(X_ho_v) > 0
         else np.empty(0)
     )
     return p_val, p_ho

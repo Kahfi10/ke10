@@ -40,7 +40,7 @@ MORPH_FEATURE_NAMES: tuple[str, ...] = (
     "is_sacrum",
     "d_canal_norm",
     "is_ct",
-    "n_nodes_norm",
+    "intra_spine_anomaly",
 )
 
 
@@ -65,7 +65,8 @@ def build_patient_spine_graph(
     patient_df: pd.DataFrame,
     *,
     rad_cols: list[str],
-    dose_scalers: StandardScaler,
+    dose_scalers: StandardScaler | dict[str, StandardScaler],
+    rad_scalers: dict[str, StandardScaler] | None = None,
     baseline_fx: int = 25,
     fractions: tuple[int, ...] = (15, 20, 25, 30),
     max_hop: int = 2,
@@ -90,11 +91,22 @@ def build_patient_spine_graph(
     ds = str(first["dataset"])
     mod = str(first.get("modality", "CT" if ds == "spine_mets_ct_seg" else "MR")).upper()
     is_ct = 1.0 if mod == "CT" else 0.0
+    mod_key = "CT" if is_ct > 0.5 else "MR"
     domain_id = int(DOMAIN_TO_ID.get(ds, -1))
 
-    # Radiomics node block (already strictly in-fold standardized in Phase 2)
-    x_rad_np = np.nan_to_num(
-        df[rad_cols].to_numpy(dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0
+    # Modality-specific in-fold standardization eliminates CT-vs-MRI scale distortion
+    raw_rad = np.nan_to_num(
+        df[rad_cols].to_numpy(dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0
+    )
+    if rad_scalers is not None and mod_key in rad_scalers:
+        x_rad_np = np.clip(rad_scalers[mod_key].transform(raw_rad), -8.0, 8.0).astype(np.float32)
+    else:
+        x_rad_np = np.clip(raw_rad, -8.0, 8.0).astype(np.float32)
+
+    active_dose_scaler = (
+        dose_scalers[mod_key]
+        if isinstance(dose_scalers, dict) and mod_key in dose_scalers
+        else (dose_scalers["all"] if isinstance(dose_scalers, dict) else dose_scalers)
     )
 
     # Virtual Dosiomics standardized strictly via train-fold dose_scaler across all scenarios
@@ -105,7 +117,7 @@ def build_patient_spine_graph(
         raw_fx = np.nan_to_num(
             df[fx_cols].to_numpy(dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0
         )
-        scaled_fx = dose_scalers.transform(raw_fx).astype(np.float32)
+        scaled_fx = np.clip(active_dose_scaler.transform(raw_fx), -8.0, 8.0).astype(np.float32)
         dose_scenarios[str(int(n_fx))] = torch.from_numpy(scaled_fx)
         eqd2_mean_col = f"fx{int(n_fx)}_eqd2_mean_gy"
         eqd2_raw_list.append(
@@ -114,7 +126,7 @@ def build_patient_spine_graph(
 
     x_dose_base = dose_scenarios[str(int(baseline_fx))]
 
-    # Morphological & FOV coordinates block (Feature-Target Isolation: no clinical labels!)
+    # Morphological & FOV coordinates (Feature-Target Isolation: no clinical labels & no FOV-length shortcut)
     z_coords = (
         np.nan_to_num(df["centroid_z_mm"].to_numpy(dtype=np.float32), nan=0.0)
         if "centroid_z_mm" in df.columns
@@ -134,10 +146,17 @@ def build_patient_spine_graph(
     )
     d_canal_norm = np.clip(d_canal_raw / 20.0, 0.0, 5.0).astype(np.float32)
     is_ct_vec = np.full(n_nodes, is_ct, dtype=np.float32)
-    n_nodes_norm = np.full(n_nodes, min(float(n_nodes), 20.0) / 20.0, dtype=np.float32)
+
+    # Self-calibrated within-patient trabecular anomaly index (detects focal lesion inside multi-level spine)
+    if n_nodes > 1:
+        pat_med = np.median(x_rad_np, axis=0, keepdims=True)
+        intra_anom = np.sqrt(np.mean(np.square(x_rad_np - pat_med), axis=1)).astype(np.float32)
+        intra_anom = np.clip(intra_anom, 0.0, 5.0)
+    else:
+        intra_anom = np.zeros(n_nodes, dtype=np.float32)
 
     x_morph_np = np.column_stack(
-        [z_rel, is_sacrum, d_canal_norm, is_ct_vec, n_nodes_norm]
+        [z_rel, is_sacrum, d_canal_norm, is_ct_vec, intra_anom]
     ).astype(np.float32)
 
     x_rad = torch.from_numpy(x_rad_np)
@@ -295,12 +314,21 @@ def build_fold_spine_graphs(
                 if col not in frame.columns:
                     frame[col] = 0.0
 
-        # Strict in-fold scaler fit on train_patients ONLY
-        tr_unique = tr_df.drop_duplicates(subset=["patient_id", "node_name"], keep="first")
-        dose_scaler = StandardScaler()
-        dose_scaler.fit(
-            np.nan_to_num(tr_unique[base_dose_cols].to_numpy(dtype=np.float64), nan=0.0)
-        )
+        # Strict in-fold per-modality scaler fit on train_patients ONLY
+        tr_unique = tr_df.drop_duplicates(subset=["patient_id", "node_name"], keep="first").copy()
+        is_ct_tr = tr_unique["dataset"].astype(str) == "spine_mets_ct_seg"
+
+        def _fit_mod_scalers(cols: list[str]) -> dict[str, StandardScaler]:
+            all_arr = np.nan_to_num(tr_unique[cols].to_numpy(dtype=np.float64), nan=0.0)
+            s_all = StandardScaler().fit(all_arr)
+            res_map: dict[str, StandardScaler] = {"all": s_all}
+            for key, mask_s in (("CT", is_ct_tr), ("MR", ~is_ct_tr)):
+                sub_arr = all_arr[mask_s.to_numpy()]
+                res_map[key] = StandardScaler().fit(sub_arr) if len(sub_arr) >= 2 else s_all
+            return res_map
+
+        rad_scalers = _fit_mod_scalers(rad_cols)
+        dose_scalers = _fit_mod_scalers(base_dose_cols)
 
         def _convert_split(frame: pd.DataFrame) -> list[dict[str, Any]]:
             if frame.empty:
@@ -311,7 +339,8 @@ def build_fold_spine_graphs(
                     build_patient_spine_graph(
                         pat_grp,
                         rad_cols=rad_cols,
-                        dose_scalers=dose_scaler,
+                        dose_scalers=dose_scalers,
+                        rad_scalers=rad_scalers,
                         baseline_fx=baseline_fx,
                         fractions=fractions,
                     )

@@ -62,8 +62,8 @@ def train_pi_cmgt_fold(
     feature_dims: dict[str, int],
     ckpt_path: Path,
     device: str | torch.device = "cpu",
-    epochs: int = 100,
-    lr: float = 8e-4,
+    epochs: int = 60,
+    lr: float = 5e-4,
     lambda_instab: float = 1.0,
     lambda_da: float = 0.15,
     lambda_phys: float = 0.25,
@@ -82,13 +82,13 @@ def train_pi_cmgt_fold(
         d_rad=int(feature_dims["rad"]),
         d_dose=int(feature_dims["dose"]),
         d_morph=int(feature_dims["morph"]),
-        d_model=64,
-        n_heads=4,
+        d_model=32,
+        n_heads=2,
         n_gat_layers=2,
-        dropout=0.30,
+        dropout=0.40,
     ).to(device)
 
-    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=5e-3)
+    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=2e-2)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs))
 
     va_batch = collate_spine_graphs(va_lbl, device=device)
@@ -97,7 +97,8 @@ def train_pi_cmgt_fold(
     y_vi_np = np.array([int(round(float(g["y_instab"]))) for g in va_lbl], dtype=np.int32)
 
     scenario_pairs = [("15", "20"), ("20", "25"), ("25", "30"), ("15", "30")]
-    best_score = -1e9
+    best_val_loss = float("inf")
+    warmup_ep = min(15, max(1, epochs // 3))
     best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
     history_rows: list[dict[str, Any]] = []
 
@@ -192,13 +193,8 @@ def train_pi_cmgt_fold(
             pi = torch.sigmoid(v_out["instab_logit"]).cpu().numpy()
             auc_f = _safe_auc(y_vf_np, pf)
             auc_i = _safe_auc(y_vi_np, pi)
-            mean_auc = 0.5 * (auc_f + auc_i)
-            score = 0.6 * mean_auc - 0.4 * min(v_loss, 5.0)
-            if epoch >= min(15, epochs) and score > best_score:
-                best_score = score
-                best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
-            elif epoch < min(15, epochs) and best_score < -1e8:
-                best_score = score
+            if epoch == warmup_ep or (epoch > warmup_ep and v_loss < best_val_loss):
+                best_val_loss = v_loss
                 best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
 
         if epoch % 20 == 0 or epoch == epochs:
@@ -217,9 +213,10 @@ def train_pi_cmgt_fold(
         {
             "state_dict": best_state,
             "feature_dims": feature_dims,
-            "d_model": 64,
-            "n_heads": 4,
+            "d_model": 32,
+            "n_heads": 2,
             "n_gat_layers": 2,
+            "dropout": 0.40,
         },
         ckpt_path,
     )
@@ -273,9 +270,10 @@ def _export_xai_attention_and_counterfactuals(
             d_rad=int(fdims["rad"]),
             d_dose=int(fdims["dose"]),
             d_morph=int(fdims["morph"]),
-            d_model=int(ckpt_payload.get("d_model", 64)),
-            n_heads=int(ckpt_payload.get("n_heads", 4)),
+            d_model=int(ckpt_payload.get("d_model", 32)),
+            n_heads=int(ckpt_payload.get("n_heads", 2)),
             n_gat_layers=int(ckpt_payload.get("n_gat_layers", 2)),
+            dropout=float(ckpt_payload.get("dropout", 0.40)),
         ).to(device)
         model.load_state_dict({k: v.to(device) for k, v in ckpt_payload["state_dict"].items()})
         model.eval()
@@ -495,7 +493,7 @@ def run_phase4_benchmark_and_training(
     data_root: Path,
     *,
     folds: list[int] | None = None,
-    pi_epochs: int = 100,
+    pi_epochs: int = 60,
     vision_epochs: int = 25,
     skip_3d_baselines: bool = False,
     allow_cpu: bool = False,
@@ -706,6 +704,28 @@ def run_phase4_benchmark_and_training(
             macro_brier = round(float(np.nanmean([mf["brier"], mi["brier"]])), 4)
             macro_ece = round(float(np.nanmean([mf["ece"], mi["ece"]])), 4)
 
+            if split_name == "cv_oof":
+                pf_aucs: list[float] = []
+                pi_aucs: list[float] = []
+                for _, grp in mod_sp.groupby("fold"):
+                    pf_aucs.append(
+                        _safe_auc(
+                            grp["y_frag"].to_numpy(dtype=np.int32),
+                            grp["prob_frag"].to_numpy(dtype=np.float64),
+                        )
+                    )
+                    pi_aucs.append(
+                        _safe_auc(
+                            grp["y_instab"].to_numpy(dtype=np.int32),
+                            grp["prob_instab"].to_numpy(dtype=np.float64),
+                        )
+                    )
+                perfold_frag = round(float(np.mean(pf_aucs)), 4) if pf_aucs else float("nan")
+                perfold_instab = round(float(np.mean(pi_aucs)), 4) if pi_aucs else float("nan")
+            else:
+                perfold_frag = float("nan")
+                perfold_instab = float("nan")
+
             table4_rows.append(
                 {
                     "split": split_name,
@@ -725,6 +745,8 @@ def run_phase4_benchmark_and_training(
                     "instab_ece": mi["ece"],
                     "instab_delong_p": dl_i_p,
                     "instab_mcnemar_p": mc_i_p,
+                    "perfold_frag_auroc": perfold_frag,
+                    "perfold_instab_auroc": perfold_instab,
                     "macro_auroc": macro_auroc,
                     "macro_auprc": macro_auprc,
                     "macro_f1": macro_f1,
@@ -739,8 +761,8 @@ def run_phase4_benchmark_and_training(
     md_lines = [
         "# Table 4: 7-Model SOTA Benchmark & Ablation Study (PI-CMGT vs Baselines)",
         "",
-        "| Split | N | Model | Frag AUROC | Instab AUROC | Macro AUROC | Macro AUPRC | Macro F1 | Brier | ECE | DeLong p (Frag / Instab) |",
-        "| :--- | ---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+        "| Split | N | Model | Frag AUROC | Instab AUROC | PerFold AUROC (F/I) | Macro AUROC | Macro AUPRC | Macro F1 | Brier | ECE | DeLong p (Frag / Instab) |",
+        "| :--- | ---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
     ]
     for _, r in t4_df.iterrows():
         p_str = (
@@ -748,9 +770,14 @@ def run_phase4_benchmark_and_training(
             if r["model"] == prop_name
             else f"{r['frag_delong_p']:.4f} / {r['instab_delong_p']:.4f}"
         )
+        pf_str = (
+            f"{r['perfold_frag_auroc']:.4f} / {r['perfold_instab_auroc']:.4f}"
+            if pd.notna(r.get("perfold_frag_auroc"))
+            else "—"
+        )
         md_lines.append(
             f"| {r['split']} | {int(r['n_patients'])} | {r['model']} | "
-            f"{r['frag_auroc']:.4f} | {r['instab_auroc']:.4f} | {r['macro_auroc']:.4f} | "
+            f"{r['frag_auroc']:.4f} | {r['instab_auroc']:.4f} | {pf_str} | {r['macro_auroc']:.4f} | "
             f"{r['macro_auprc']:.4f} | {r['macro_f1']:.4f} | {r['macro_brier']:.4f} | "
             f"{r['macro_ece']:.4f} | {p_str} |"
         )

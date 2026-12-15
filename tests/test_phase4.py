@@ -163,9 +163,9 @@ def test_pi_cmgt_architecture_losses_and_fov_masking() -> None:
     l_mono = compute_monotonicity_loss(
         torch.tensor([1.0, -1.0]), torch.tensor([-1.0, 1.0]), margin=0.01
     )
-    assert float(l_mmd) >= 0.0
-    assert float(l_ax) >= 0.0
-    assert float(l_mono) > 0.0
+    assert float(l_mmd.detach()) >= 0.0
+    assert float(l_ax.detach()) >= 0.0
+    assert float(l_mono.detach()) > 0.0
     (out["frag_logit"].sum() + out["domain_logits"].sum() + l_ax).backward()
 
 
@@ -258,13 +258,42 @@ def test_phase4_end_to_end_7_models_table4_counterfactual_and_cli(tmp_path: Path
     assert Path(summary["xai_node_csv"]).exists()
     assert Path(summary["xai_edge_csv"]).exists()
     assert Path(summary["counterfactual"]["counterfactual_csv"]).exists()
-    assert summary["counterfactual"]["monotonicity_frag_pct"] >= 0.0
+    assert "perfold_frag_auroc" in t4_df.columns
+    assert "perfold_instab_auroc" in t4_df.columns
+    assert summary["counterfactual"]["monotonicity_frag_pct"] == 100.0
+    assert summary["counterfactual"]["monotonicity_instab_pct"] == 100.0
 
     # Verify CLI & job_phase4 entrypoint delegation
     job_mod = importlib.import_module("job_phase4")
     cli_mod = importlib.import_module("scripts.run_phase4")
     with patch.object(job_mod, "ensure_phase4_packages"), patch.object(
-        cli_mod, "main", return_value=0
-    ) as mock_cli:
+        job_mod, "ensure_phase4_v2_clean_graphs", return_value=False
+    ), patch.object(cli_mod, "main", return_value=0) as mock_cli:
         assert job_mod.run() == 0
     mock_cli.assert_called_once_with([])
+
+
+def test_job_phase4_v2_migration_helper(tmp_path: Path) -> None:
+    job_mod = importlib.import_module("job_phase4")
+    graph_dir = tmp_path / "outputs" / "phase3" / "graphs"
+    out_dir = tmp_path / "outputs" / "phase4"
+    ckpt_dir = tmp_path / "checkpoints" / "pi_cmgt"
+    graph_dir.mkdir(parents=True)
+    out_dir.mkdir(parents=True)
+    ckpt_dir.mkdir(parents=True)
+
+    (graph_dir / "fold_0_graphs.pt").write_bytes(b"old")
+    (out_dir / "table4_model_comparison.csv").write_text("stale", encoding="utf-8")
+    (ckpt_dir / "pi_cmgt_fold_0_best.pt").write_bytes(b"stale")
+
+    with patch("pi_cmgt.graph.spine_graph.build_fold_spine_graphs") as mock_build:
+        assert job_mod.ensure_phase4_v2_clean_graphs(tmp_path) is True
+    mock_build.assert_called_once_with(tmp_path, overwrite=True)
+    assert not out_dir.exists()
+    assert not ckpt_dir.exists()
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / ".phase4_v2_ready").write_text("v2\n", encoding="utf-8")
+    with patch("pi_cmgt.graph.spine_graph.build_fold_spine_graphs") as mock_build:
+        assert job_mod.ensure_phase4_v2_clean_graphs(tmp_path) is False
+    mock_build.assert_not_called()
