@@ -462,8 +462,11 @@ def _summarize_table2(
     ]
     group_cols = ["eval_split", "dataset"] if by_dataset else ["eval_split"]
     for keys, grp in per_sample_df.groupby(group_cols):
-        split_name = str(keys[0]) if by_dataset else str(keys)
-        ds_name = str(keys[1]) if by_dataset else None
+        if by_dataset:
+            split_name, ds_name = str(keys[0]), str(keys[1])
+        else:
+            split_name = str(keys[0]) if isinstance(keys, tuple) else str(keys)
+            ds_name = None
         for struct_name, c_dsc, c_nsd, c_hd in metric_cols:
             row_dict: dict[str, Any] = {"split": split_name}
             if ds_name is not None:
