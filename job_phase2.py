@@ -78,9 +78,13 @@ def run() -> int:
             "25",
             "--fast-totalseg",
             "--workers",
-            "4",
+            "8",
         ]
     )
+    t2_md = Path("/persist/pi_cmgt_data/outputs/phase2/table2_segmentation_summary.md")
+    if t2_md.exists():
+        print("\n=== Table 2 Segmentation Summary ===")
+        print(t2_md.read_text(encoding="utf-8"), flush=True)
     print(
         "Selesai Fase 2! Hasil Table 2 (DSC/NSD/HD95), checkpoints, dan fitur radiomics tersimpan di /persist/pi_cmgt_data/outputs/phase2/."
     )

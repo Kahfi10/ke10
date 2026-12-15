@@ -38,8 +38,15 @@ def compute_binary_surface_metrics(
     inter = int(np.sum(pred & gt))
     dsc = float(2.0 * inter / (pred_sum + gt_sum))
 
-    pred_surf = _extract_surface(pred)
-    gt_surf = _extract_surface(gt)
+    # Tight union bounding box is convex, so Euclidean surface distances are identical
+    union_coords = np.argwhere(pred | gt)
+    lo = np.maximum(union_coords.min(axis=0) - 1, 0)
+    hi = np.minimum(union_coords.max(axis=0) + 2, pred.shape)
+    sub_pred = pred[lo[0] : hi[0], lo[1] : hi[1], lo[2] : hi[2]]
+    sub_gt = gt[lo[0] : hi[0], lo[1] : hi[1], lo[2] : hi[2]]
+
+    pred_surf = _extract_surface(sub_pred)
+    gt_surf = _extract_surface(sub_gt)
 
     # Distance from each foreground voxel to the opposite surface
     dt_gt = distance_transform_edt(~gt_surf, sampling=spacing_mm)

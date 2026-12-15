@@ -292,7 +292,7 @@ def test_phase2_cli_and_entrypoint_delegation(tmp_path: Path) -> None:
             "25",
             "--fast-totalseg",
             "--workers",
-            "4",
+            "8",
         ]
     )
 
@@ -352,3 +352,84 @@ def test_backbone_crop_cache_and_vram_safeguards(tmp_path: Path) -> None:
     assert "expandable_segments" not in (
         Path(__file__).resolve().parents[1] / "job_phase2.py"
     ).read_text(encoding="utf-8").split('os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF"')[1].splitlines()[0]
+
+
+def test_vectorized_glrlm_and_bbox_crop_equivalence(tmp_path: Path) -> None:
+    from scipy.ndimage import binary_erosion, distance_transform_edt
+
+    from pi_cmgt.radiomics.extractor import _extract_numpy_ibsi_features, _quantize_roi_values
+    from pi_cmgt.segmentation.metrics import compute_binary_surface_metrics
+
+    rng = np.random.default_rng(123)
+    vol = rng.normal(0.5, 0.25, size=(120, 120, 110)).astype(np.float32)
+    mask = np.zeros_like(vol, dtype=bool)
+    mask[50:66, 48:64, 42:62] = True
+    # Leave a hole inside ROI to test non-contiguous runs along every axis
+    mask[56:60, 54:58, 50:54] = False
+
+    feats = _extract_numpy_ibsi_features(vol, mask, spacing_mm=(1.0, 1.0, 1.0), n_bins=32)
+
+    # Naive reference GLRLM on cropped ROI
+    sub_v = vol[50:66, 48:64, 42:62]
+    sub_m = mask[50:66, 48:64, 42:62]
+    q_vol = np.full(sub_v.shape, -1, dtype=np.int32)
+    q_vol[sub_m] = _quantize_roi_values(sub_v[sub_m].astype(np.float64), n_bins=32)
+    max_run = max(sub_v.shape)
+    ref_glrlm = np.zeros((32, max_run), dtype=np.float64)
+    for axis in (0, 1, 2):
+        flat = np.moveaxis(q_vol, axis, -1).reshape(-1, sub_v.shape[axis])
+        for line in flat:
+            cur, rlen = -1, 0
+            for val in line:
+                if val < 0:
+                    if cur >= 0 and rlen > 0:
+                        ref_glrlm[cur, rlen - 1] += 1.0
+                    cur, rlen = -1, 0
+                elif val == cur:
+                    rlen += 1
+                else:
+                    if cur >= 0 and rlen > 0:
+                        ref_glrlm[cur, rlen - 1] += 1.0
+                    cur, rlen = int(val), 1
+            if cur >= 0 and rlen > 0:
+                ref_glrlm[cur, rlen - 1] += 1.0
+    nr = float(ref_glrlm.sum())
+    rl_idx = np.arange(1, max_run + 1, dtype=np.float64)[None, :]
+    assert abs(feats["glrlm_ShortRunEmphasis"] - float(np.sum(ref_glrlm / (rl_idx**2)) / nr)) < 1e-12
+    assert abs(feats["glrlm_LongRunEmphasis"] - float(np.sum(ref_glrlm * (rl_idx**2)) / nr)) < 1e-12
+    assert abs(feats["glrlm_GrayLevelNonUniformity"] - float(np.sum(ref_glrlm.sum(axis=1) ** 2) / nr)) < 1e-10
+    assert abs(feats["glrlm_RunLengthNonUniformity"] - float(np.sum(ref_glrlm.sum(axis=0) ** 2) / nr)) < 1e-10
+
+    # Verify global centroids + d_canal preserve offset inside large padded volume
+    canon = np.zeros(vol.shape, dtype=np.int32)
+    canon[50:66, 48:64, 42:62] = 1
+    canon[68:76, 50:60, 44:60] = 2  # spinal canal 2 voxels away in X/Z -> min distance ~2.0 mm
+    img_p = tmp_path / "padded_vol.nii.gz"
+    msk_p = tmp_path / "padded_msk.nii.gz"
+    nib.save(nib.Nifti1Image(vol, np.eye(4)), str(img_p))
+    nib.save(nib.Nifti1Image(canon, np.eye(4)), str(msk_p))
+    rows = extract_patient_radiomics(
+        patient_id="OFF1",
+        dataset="tcga_cesc",
+        modality="MR",
+        image_nii=img_p,
+        canonical_mask_nii=msk_p,
+        compute_perturbed=True,
+        prefer_pyradiomics=False,
+    )
+    assert len(rows) == 2
+    assert abs(rows[0]["centroid_x_mm"] - 57.5) < 0.2
+    assert abs(rows[0]["centroid_y_mm"] - 55.5) < 0.2
+    assert abs(rows[0]["centroid_z_mm"] - 51.5) < 0.2
+    assert rows[0]["d_canal_min_mm"] > 0.0
+
+    # Verify surface metrics bbox matches uncropped EDT exactly
+    pred = mask
+    gt = np.zeros_like(mask)
+    gt[51:67, 49:65, 43:61] = True
+    fast_m = compute_binary_surface_metrics(pred, gt)
+    ps = pred ^ binary_erosion(pred, border_value=0)
+    gs = gt ^ binary_erosion(gt, border_value=0)
+    dists = np.concatenate([distance_transform_edt(~gs)[ps], distance_transform_edt(~ps)[gs]])
+    assert abs(fast_m["nsd"] - float(np.mean(dists <= 2.0))) < 1e-12
+    assert abs(fast_m["hd95_mm"] - float(np.percentile(dists, 95))) < 1e-12

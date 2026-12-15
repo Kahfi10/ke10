@@ -56,6 +56,22 @@ def perturb_roi_mask(mask: np.ndarray, shift_voxels: tuple[int, int, int] = (1, 
     return perturbed if int(np.sum(perturbed)) > 10 else arr
 
 
+_HAS_PYRADIOMICS: bool | None = None
+
+
+def _mask_bbox(mask: np.ndarray, *, margin: int = 0) -> tuple[np.ndarray, np.ndarray]:
+    """Compute tight 3D bounding box [lo, hi) with optional margin without full argwhere allocations."""
+    z_any = np.flatnonzero(mask.any(axis=(1, 2)))
+    y_any = np.flatnonzero(mask.any(axis=(0, 2)))
+    x_any = np.flatnonzero(mask.any(axis=(0, 1)))
+    lo = np.maximum(np.array([z_any[0], y_any[0], x_any[0]], dtype=np.int64) - margin, 0)
+    hi = np.minimum(
+        np.array([z_any[-1], y_any[-1], x_any[-1]], dtype=np.int64) + margin + 1,
+        np.array(mask.shape, dtype=np.int64),
+    )
+    return lo, hi
+
+
 def _quantize_roi_values(
     vals: np.ndarray,
     *,
@@ -172,32 +188,28 @@ def _extract_numpy_ibsi_features(
     else:
         glcm_contrast = glcm_dissim = glcm_homog = glcm_asm = glcm_energy = glcm_corr = 0.0
 
-    # 3D GLRLM along 3 principal axes
+    # Vectorized 3D GLRLM along 3 principal axes (sentinel -1 separates rows so runs never merge)
     max_run = max(sub_v.shape)
     glrlm = np.zeros((n_bins, max_run), dtype=np.float64)
     for axis in (0, 1, 2):
         moved = np.moveaxis(q_vol, axis, -1)
         flat_lines = moved.reshape(-1, moved.shape[-1])
-        for line in flat_lines:
-            if not np.any(line >= 0):
-                continue
-            cur = -1
-            run_len = 0
-            for val in line:
-                if val < 0:
-                    if cur >= 0 and run_len > 0:
-                        glrlm[cur, run_len - 1] += 1.0
-                    cur = -1
-                    run_len = 0
-                elif val == cur:
-                    run_len += 1
-                else:
-                    if cur >= 0 and run_len > 0:
-                        glrlm[cur, run_len - 1] += 1.0
-                    cur = int(val)
-                    run_len = 1
-            if cur >= 0 and run_len > 0:
-                glrlm[cur, run_len - 1] += 1.0
+        fg_lines = flat_lines[np.any(flat_lines >= 0, axis=1)]
+        if fg_lines.size == 0:
+            continue
+        sentinel = np.full((fg_lines.shape[0], 1), -1, dtype=np.int32)
+        seq = np.concatenate([sentinel, fg_lines], axis=1).ravel()
+        seq = np.append(seq, -1)
+        changes = np.flatnonzero(seq[1:] != seq[:-1]) + 1
+        bounds = np.empty(changes.size + 2, dtype=np.int64)
+        bounds[0] = 0
+        bounds[1:-1] = changes
+        bounds[-1] = seq.size
+        seg_vals = seq[bounds[:-1]]
+        seg_lens = np.diff(bounds)
+        valid_runs = seg_vals >= 0
+        if np.any(valid_runs):
+            np.add.at(glrlm, (seg_vals[valid_runs], seg_lens[valid_runs] - 1), 1.0)
 
     nr = float(glrlm.sum())
     if nr > 0:
@@ -209,18 +221,17 @@ def _extract_numpy_ibsi_features(
     else:
         sre = lre = gln_rl = rln = 0.0
 
-    # 3D GLSZM (connected zones per gray level)
+    # 3D GLSZM (connected zones per present gray level)
     zone_sizes: list[tuple[int, int]] = []
-    for g in range(n_bins):
-        g_mask = q_vol == g
-        if not np.any(g_mask):
-            continue
+    for g in np.unique(q_vals):
+        g_int = int(g)
+        g_mask = q_vol == g_int
         labeled, n_comp = cc_label(g_mask)
         if n_comp > 0:
             counts = np.bincount(labeled.ravel())[1:]
             for sz in counts:
                 if sz > 0:
-                    zone_sizes.append((g, int(sz)))
+                    zone_sizes.append((g_int, int(sz)))
     nz_sz = float(len(zone_sizes))
     if nz_sz > 0:
         sz_arr = np.array([z[1] for z in zone_sizes], dtype=np.float64)
@@ -319,21 +330,28 @@ def _extract_numpy_ibsi_features(
 
 
 def _extract_pyradiomics_features(
-    image_nii: Path,
+    volume: np.ndarray,
     mask_arr: np.ndarray,
-    affine: np.ndarray,
     *,
+    spacing_mm: tuple[float, float, float] = (1.0, 1.0, 1.0),
     bin_width: float,
 ) -> dict[str, float] | None:
-    """Use official PyRadiomics if installed; return None if unavailable."""
+    """Use official PyRadiomics on in-memory arrays if installed; return None if unavailable."""
+    global _HAS_PYRADIOMICS
+    if _HAS_PYRADIOMICS is False:
+        return None
     try:
         import SimpleITK as sitk  # type: ignore[import-not-found]
         from radiomics import featureextractor  # type: ignore[import-not-found]
+
+        _HAS_PYRADIOMICS = True
     except ImportError:
+        _HAS_PYRADIOMICS = False
         return None
 
-    img_sitk = sitk.ReadImage(str(image_nii))
     # nibabel loads NIfTI arrays as (X, Y, Z), whereas SimpleITK expects (Z, Y, X)
+    img_sitk = sitk.GetImageFromArray(np.transpose(volume, (2, 1, 0)).astype(np.float32))
+    img_sitk.SetSpacing(tuple(float(s) for s in spacing_mm))
     msk_sitk = sitk.GetImageFromArray(np.transpose(mask_arr, (2, 1, 0)).astype(np.uint8))
     msk_sitk.CopyInformation(img_sitk)
 
@@ -369,9 +387,9 @@ def extract_roi_radiomics(
     prefer_pyradiomics: bool = True,
 ) -> dict[str, float]:
     """Extract IBSI radiomics features for a 3D binary ROI mask."""
-    if prefer_pyradiomics and image_nii is not None and affine is not None:
+    if prefer_pyradiomics and (image_nii is not None or affine is not None):
         pyrad = _extract_pyradiomics_features(
-            image_nii, mask, affine, bin_width=bin_width
+            volume, mask, spacing_mm=spacing_mm, bin_width=bin_width
         )
         if pyrad:
             return pyrad
@@ -452,15 +470,30 @@ def extract_patient_radiomics(
 ) -> list[dict[str, Any]]:
     """Extract trabecular + cortical radiomics and spatial metadata per vertebra for one scan."""
     img_obj = nib.load(str(image_nii))
-    vol = np.asarray(img_obj.get_fdata(), dtype=np.float32)
+    vol = np.asarray(img_obj.get_fdata(dtype=np.float32), dtype=np.float32)
     spacing = tuple(float(abs(v)) for v in img_obj.header.get_zooms()[:3])
 
-    canon_arr = np.asarray(nib.load(str(canonical_mask_nii)).get_fdata(), dtype=np.int32)
+    canon_arr = np.asarray(nib.load(str(canonical_mask_nii)).get_fdata(dtype=np.float32), dtype=np.int32)
     raw_arr = None
     sidecar = None
     if base_mask_nii is not None and Path(base_mask_nii).exists():
-        raw_arr = np.asarray(nib.load(str(base_mask_nii)).get_fdata(), dtype=np.int32)
+        raw_arr = np.asarray(nib.load(str(base_mask_nii)).get_fdata(dtype=np.float32), dtype=np.int32)
         sidecar = Path(base_mask_nii).with_suffix("").with_suffix(".json")
+
+    fg_union = canon_arr > 0
+    if raw_arr is not None:
+        fg_union = fg_union | (raw_arr > 0)
+    if not np.any(fg_union):
+        return []
+
+    # Tight global foreground crop (convex) avoids 512x512x500 EDT & connected-component overhead
+    glo, ghi = _mask_bbox(fg_union, margin=4)
+    ox, oy, oz = int(glo[0]), int(glo[1]), int(glo[2])
+    slc_global = (slice(glo[0], ghi[0]), slice(glo[1], ghi[1]), slice(glo[2], ghi[2]))
+    vol = vol[slc_global]
+    canon_arr = canon_arr[slc_global]
+    if raw_arr is not None:
+        raw_arr = raw_arr[slc_global]
 
     canal_mask = canon_arr == 2
     canal_edt = (
@@ -477,13 +510,30 @@ def extract_patient_radiomics(
     rows: list[dict[str, Any]] = []
     for inst in instances:
         v_mask = inst["mask"]
+        if not np.any(v_mask):
+            continue
         node_name = inst["node_name"]
-        cx, cy, cz = [float(x) for x in center_of_mass(v_mask)]
-        d_canal = float(np.min(canal_edt[v_mask])) if canal_edt is not None else float("nan")
 
-        trab_mask, cortex_mask = erode_trabecular_core(v_mask, erosion_voxels=3)
+        # Tight per-vertebra crop (+3 voxels supports erosion/perturbation identically without full-volume ops)
+        rlo, rhi = _mask_bbox(v_mask, margin=3)
+        slc_roi = (slice(rlo[0], rhi[0]), slice(rlo[1], rhi[1]), slice(rlo[2], rhi[2]))
+        sub_vol = vol[slc_roi]
+        sub_mask = v_mask[slc_roi]
+        sub_canal_edt = canal_edt[slc_roi] if canal_edt is not None else None
+
+        cx_sub, cy_sub, cz_sub = [float(x) for x in center_of_mass(sub_mask)]
+        cx = ox + int(rlo[0]) + cx_sub
+        cy = oy + int(rlo[1]) + cy_sub
+        cz = oz + int(rlo[2]) + cz_sub
+        d_canal = (
+            float(np.min(sub_canal_edt[sub_mask]))
+            if sub_canal_edt is not None
+            else float("nan")
+        )
+
+        trab_mask, cortex_mask = erode_trabecular_core(sub_mask, erosion_voxels=3)
         trab_feats = extract_roi_radiomics(
-            vol,
+            sub_vol,
             trab_mask,
             image_nii=image_nii,
             affine=img_obj.affine,
@@ -492,7 +542,7 @@ def extract_patient_radiomics(
             prefer_pyradiomics=prefer_pyradiomics,
         )
         cort_feats = extract_roi_radiomics(
-            vol,
+            sub_vol,
             cortex_mask,
             image_nii=image_nii,
             affine=img_obj.affine,
@@ -522,7 +572,7 @@ def extract_patient_radiomics(
             pert_trab = perturb_roi_mask(trab_mask)
             pert_cort = perturb_roi_mask(cortex_mask)
             p_trab_feats = extract_roi_radiomics(
-                vol,
+                sub_vol,
                 pert_trab,
                 image_nii=image_nii,
                 affine=img_obj.affine,
@@ -531,7 +581,7 @@ def extract_patient_radiomics(
                 prefer_pyradiomics=prefer_pyradiomics,
             )
             p_cort_feats = extract_roi_radiomics(
-                vol,
+                sub_vol,
                 pert_cort,
                 image_nii=image_nii,
                 affine=img_obj.affine,

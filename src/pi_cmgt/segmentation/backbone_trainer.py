@@ -424,6 +424,7 @@ def train_and_evaluate_segmentation(
     all_eval_rows: list[dict[str, Any]] = []
     best_fold_ckpt: Path | None = None
     best_overall_dsc = -1.0
+    trained_any_fold = False
     max_label_id = len(CANONICAL_LABELS) - 1
     patches_per_scan = 2
     grad_accum_steps = 2
@@ -459,6 +460,7 @@ def train_and_evaluate_segmentation(
                 best_fold_ckpt = fold_ckpt
             continue
 
+        trained_any_fold = True
         rng = np.random.default_rng(42 + fold_id)
         torch.manual_seed(42 + fold_id)
         model = build_segmentation_model(
@@ -570,6 +572,31 @@ def train_and_evaluate_segmentation(
         if device == "cuda":
             torch.cuda.empty_cache()
 
+    per_fold_csv = out_dir / "segmentation_metrics_per_fold.csv"
+    t2_csv = out_dir / "table2_segmentation_summary.csv"
+    t2_md = out_dir / "table2_segmentation_summary.md"
+
+    # Resume shortcut: if all target folds & hold-out Table 2 are already persisted, skip re-evaluating hold-out
+    if not trained_any_fold and not overwrite and per_fold_csv.exists() and t2_csv.exists() and t2_md.exists():
+        existing_df = pd.read_csv(per_fold_csv)
+        has_holdout = (
+            "eval_split" in existing_df.columns
+            and (existing_df["eval_split"] == "holdout_test").any()
+        )
+        holdout_pids = set(splits_data["holdout_patients"])
+        holdout_records = crop_df[crop_df["patient_id"].isin(holdout_pids)].to_dict(orient="records")
+        if has_holdout or not holdout_records:
+            logger.info("Resuming: Table 2 and hold-out evaluation already complete (%s)", t2_csv)
+            return {
+                "arch": arch,
+                "folds_evaluated": target_folds,
+                "total_eval_samples": len(existing_df),
+                "best_fold_ckpt": str(best_fold_ckpt) if best_fold_ckpt else None,
+                "per_fold_csv": str(per_fold_csv),
+                "table2_csv": str(t2_csv),
+                "table2_md": str(t2_md),
+            }
+
     # Locked Hold-out Test Evaluation using best CV fold checkpoint
     holdout_pids = set(splits_data["holdout_patients"])
     holdout_records = crop_df[crop_df["patient_id"].isin(holdout_pids)].to_dict(orient="records")
@@ -589,12 +616,9 @@ def train_and_evaluate_segmentation(
             torch.cuda.empty_cache()
 
     per_sample_df = pd.DataFrame(all_eval_rows)
-    per_fold_csv = out_dir / "segmentation_metrics_per_fold.csv"
     per_sample_df.to_csv(per_fold_csv, index=False)
 
     table2_df = _summarize_table2(per_sample_df)
-    t2_csv = out_dir / "table2_segmentation_summary.csv"
-    t2_md = out_dir / "table2_segmentation_summary.md"
     table2_df.to_csv(t2_csv, index=False)
 
     md_lines = [
