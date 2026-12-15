@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import logging
+import multiprocessing
 import os
+import sys
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
@@ -200,17 +202,37 @@ def run_radiomics_extraction_and_selection(
         all_rows: list[dict[str, Any]] = []
 
         if tasks:
+            src_dir = str(Path(__file__).resolve().parents[2])
+            if src_dir not in sys.path:
+                sys.path.insert(0, src_dir)
+            py_path = os.environ.get("PYTHONPATH", "")
+            if src_dir not in py_path.split(os.pathsep):
+                os.environ["PYTHONPATH"] = f"{src_dir}{os.pathsep}{py_path}" if py_path else src_dir
+            for thr_var in (
+                "OMP_NUM_THREADS",
+                "OPENBLAS_NUM_THREADS",
+                "MKL_NUM_THREADS",
+                "NUMEXPR_NUM_THREADS",
+            ):
+                os.environ.setdefault(thr_var, "1")
+
             try:
-                pool_cm = ProcessPoolExecutor(max_workers=max_workers, max_tasks_per_child=15)
+                pool_cm = ProcessPoolExecutor(
+                    max_workers=max_workers,
+                    mp_context=multiprocessing.get_context("spawn"),
+                )
             except TypeError:
                 pool_cm = ProcessPoolExecutor(max_workers=max_workers)
             with pool_cm as pool:
                 futs = {pool.submit(_radiomics_worker, t): t for t in tasks}
-                for fut in tqdm(
-                    as_completed(futs),
-                    total=len(futs),
-                    desc="Phase2 IBSI Radiomics",
-                    unit="scan",
+                for done_idx, fut in enumerate(
+                    tqdm(
+                        as_completed(futs),
+                        total=len(futs),
+                        desc="Phase2 IBSI Radiomics",
+                        unit="scan",
+                    ),
+                    start=1,
                 ):
                     t = futs[fut]
                     try:
@@ -219,6 +241,8 @@ def run_radiomics_extraction_and_selection(
                         logger.warning(
                             "Radiomics failed for %s: %s", t["patient_id"], exc
                         )
+                    if done_idx % 50 == 0 or done_idx == len(futs):
+                        print(f"[Radiomics] {done_idx}/{len(futs)} scans selesai", flush=True)
 
         rad_df = pd.DataFrame(all_rows)
         if not rad_df.empty and clean_csv.exists():

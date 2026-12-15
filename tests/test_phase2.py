@@ -433,3 +433,47 @@ def test_vectorized_glrlm_and_bbox_crop_equivalence(tmp_path: Path) -> None:
     dists = np.concatenate([distance_transform_edt(~gs)[ps], distance_transform_edt(~ps)[gs]])
     assert abs(fast_m["nsd"] - float(np.mean(dists <= 2.0))) < 1e-12
     assert abs(fast_m["hd95_mm"] - float(np.percentile(dists, 95))) < 1e-12
+
+
+def test_radiomics_spawn_pool_safety(tmp_path: Path) -> None:
+    import multiprocessing
+    from concurrent.futures import ProcessPoolExecutor
+
+    from pi_cmgt.radiomics.feature_selection import _radiomics_worker
+
+    fs_src = (
+        Path(__file__).resolve().parents[1]
+        / "src"
+        / "pi_cmgt"
+        / "radiomics"
+        / "feature_selection.py"
+    ).read_text(encoding="utf-8")
+    assert 'get_context("spawn")' in fs_src
+    assert "max_tasks_per_child" not in fs_src
+
+    rng = np.random.default_rng(7)
+    vol = rng.normal(0.0, 1.0, size=(32, 32, 32)).astype(np.float32)
+    canon = np.zeros((32, 32, 32), dtype=np.int32)
+    canon[10:20, 10:20, 10:20] = 1
+    canon[22:26, 12:18, 10:20] = 2
+    img_p = tmp_path / "spawn_v.nii.gz"
+    msk_p = tmp_path / "spawn_m.nii.gz"
+    nib.save(nib.Nifti1Image(vol, np.eye(4)), str(img_p))
+    nib.save(nib.Nifti1Image(canon, np.eye(4)), str(msk_p))
+
+    task = {
+        "patient_id": "SPW1",
+        "dataset": "tcga_cesc",
+        "modality": "MR",
+        "image_nii_path": str(img_p),
+        "canonical_mask_path": str(msk_p),
+        "base_mask_path": "",
+        "compute_perturbed": False,
+        "prefer_pyradiomics": False,
+    }
+    with ProcessPoolExecutor(
+        max_workers=2, mp_context=multiprocessing.get_context("spawn")
+    ) as pool:
+        res = pool.submit(_radiomics_worker, task).result(timeout=30)
+    assert len(res) == 1
+    assert res[0]["patient_id"] == "SPW1"
