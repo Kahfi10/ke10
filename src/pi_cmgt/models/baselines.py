@@ -1,0 +1,497 @@
+"""External SOTA baselines (3D ResNet, 3D Swin-Encoder, Tabular ML, Clinical LR) and GNN ablations."""
+
+from __future__ import annotations
+
+import logging
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from sklearn.ensemble import GradientBoostingClassifier, RandomForestClassifier
+from sklearn.linear_model import LogisticRegression
+from sklearn.preprocessing import StandardScaler
+
+from .pi_cmgt import collate_spine_graphs, compute_focal_bce_loss
+
+logger = logging.getLogger(__name__)
+
+
+def _aggregate_graph_nodes_to_patient_vec(
+    graph: dict[str, Any],
+    *,
+    mode: str = "morph",
+) -> np.ndarray:
+    """Aggregate per-vertebra node matrix into a fixed patient-level feature vector."""
+    if mode == "morph":
+        arr = graph["x_morph"].detach().cpu().numpy().astype(np.float64)
+    elif mode == "rad":
+        arr = graph["x_rad"].detach().cpu().numpy().astype(np.float64)
+    elif mode == "rad_dose":
+        arr = np.concatenate(
+            [
+                graph["x_rad"].detach().cpu().numpy(),
+                graph["x_dose"].detach().cpu().numpy(),
+                graph["x_morph"].detach().cpu().numpy(),
+            ],
+            axis=1,
+        ).astype(np.float64)
+    else:
+        raise ValueError(f"Unknown feature mode: {mode}")
+
+    mean_v = np.mean(arr, axis=0)
+    max_v = np.max(arr, axis=0)
+    std_v = np.std(arr, axis=0) if arr.shape[0] > 1 else np.zeros_like(mean_v)
+    return np.nan_to_num(np.concatenate([mean_v, max_v, std_v]), nan=0.0, posinf=0.0, neginf=0.0)
+
+
+def _fit_predict_tabular_binary(
+    X_tr: np.ndarray,
+    y_tr: np.ndarray,
+    X_val: np.ndarray,
+    X_ho: np.ndarray,
+    *,
+    kind: str = "gbdt",
+    seed: int = 42,
+) -> tuple[np.ndarray, np.ndarray]:
+    if len(np.unique(y_tr)) < 2:
+        const_p = float(np.mean(y_tr))
+        return (
+            np.full(len(X_val), const_p, dtype=np.float64),
+            np.full(len(X_ho), const_p, dtype=np.float64),
+        )
+
+    scaler = StandardScaler()
+    X_tr_s = scaler.fit_transform(X_tr)
+    X_val_s = scaler.transform(X_val) if len(X_val) > 0 else np.empty((0, X_tr.shape[1]))
+    X_ho_s = scaler.transform(X_ho) if len(X_ho) > 0 else np.empty((0, X_tr.shape[1]))
+
+    if kind == "logreg":
+        clf = LogisticRegression(C=0.5, max_iter=1000, class_weight="balanced", random_state=seed)
+        clf.fit(X_tr_s, y_tr)
+        p_val = clf.predict_proba(X_val_s)[:, 1] if len(X_val_s) > 0 else np.empty(0)
+        p_ho = clf.predict_proba(X_ho_s)[:, 1] if len(X_ho_s) > 0 else np.empty(0)
+        return p_val, p_ho
+
+    # Regularized Tabular ensemble (low-depth GBDT + shallow RF for small clinical N)
+    gb = GradientBoostingClassifier(
+        n_estimators=70, max_depth=2, learning_rate=0.05, subsample=0.8, random_state=seed
+    )
+    rf = RandomForestClassifier(
+        n_estimators=120, max_depth=4, min_samples_leaf=2, class_weight="balanced", random_state=seed
+    )
+    gb.fit(X_tr_s, y_tr)
+    rf.fit(X_tr_s, y_tr)
+    p_val = (
+        0.5 * gb.predict_proba(X_val_s)[:, 1] + 0.5 * rf.predict_proba(X_val_s)[:, 1]
+        if len(X_val_s) > 0
+        else np.empty(0)
+    )
+    p_ho = (
+        0.5 * gb.predict_proba(X_ho_s)[:, 1] + 0.5 * rf.predict_proba(X_ho_s)[:, 1]
+        if len(X_ho_s) > 0
+        else np.empty(0)
+    )
+    return p_val, p_ho
+
+
+def run_tabular_baseline_fold(
+    train_graphs: list[dict[str, Any]],
+    val_graphs: list[dict[str, Any]],
+    holdout_graphs: list[dict[str, Any]],
+    *,
+    mode: str,
+    kind: str,
+    seed: int = 42,
+) -> dict[str, np.ndarray]:
+    """Train & predict one CV fold for Clinical LR / Tabular Radiomics / Radiomics+EQD2 ablation."""
+    tr_lbl = [g for g in train_graphs if g["has_clinical_label"]]
+    va_lbl = [g for g in val_graphs if g["has_clinical_label"]]
+    ho_lbl = [g for g in holdout_graphs if g["has_clinical_label"]]
+
+    X_tr = np.vstack([_aggregate_graph_nodes_to_patient_vec(g, mode=mode) for g in tr_lbl])
+    X_val = np.vstack([_aggregate_graph_nodes_to_patient_vec(g, mode=mode) for g in va_lbl])
+    X_ho = np.vstack([_aggregate_graph_nodes_to_patient_vec(g, mode=mode) for g in ho_lbl])
+
+    y_frag_tr = np.array([int(round(float(g["y_frag"]))) for g in tr_lbl], dtype=np.int32)
+    y_inst_tr = np.array([int(round(float(g["y_instab"]))) for g in tr_lbl], dtype=np.int32)
+
+    vf, hf = _fit_predict_tabular_binary(X_tr, y_frag_tr, X_val, X_ho, kind=kind, seed=seed)
+    vi, hi = _fit_predict_tabular_binary(X_tr, y_inst_tr, X_val, X_ho, kind=kind, seed=seed + 1)
+    return {
+        "val_frag": vf,
+        "val_instab": vi,
+        "ho_frag": hf,
+        "ho_instab": hi,
+    }
+
+
+class StandardGCNClassifier(nn.Module):
+    """Standard 2-layer GCN without edge attributes, cross-attention, or physics losses."""
+
+    def __init__(self, in_dim: int, hidden_dim: int = 64, dropout: float = 0.35) -> None:
+        super().__init__()
+        self.lin1 = nn.Linear(in_dim, hidden_dim)
+        self.lin2 = nn.Linear(hidden_dim, hidden_dim)
+        self.norm1 = nn.LayerNorm(hidden_dim)
+        self.norm2 = nn.LayerNorm(hidden_dim)
+        self.drop = nn.Dropout(dropout)
+        self.head = nn.Sequential(
+            nn.Linear(hidden_dim, hidden_dim // 2),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim // 2, 2),
+        )
+
+    @staticmethod
+    def _gcn_propagate(x: torch.Tensor, edge_index: torch.Tensor) -> torch.Tensor:
+        src, dst = edge_index[0], edge_index[1]
+        n = x.size(0)
+        deg = torch.zeros((n,), device=x.device, dtype=x.dtype)
+        deg.index_add_(0, dst, torch.ones_like(dst, dtype=x.dtype))
+        deg_inv_sqrt = torch.pow(deg.clamp(min=1.0), -0.5)
+        norm_w = deg_inv_sqrt[src] * deg_inv_sqrt[dst]
+        out = torch.zeros_like(x)
+        out.index_add_(0, dst, x[src] * norm_w.unsqueeze(-1))
+        return out
+
+    def forward_batch(self, batch: dict[str, Any]) -> torch.Tensor:
+        x = torch.cat([batch["x_rad"], batch["x_dose"], batch["x_morph"]], dim=-1)
+        ei = batch["edge_index"]
+        bi = batch["batch_idx"]
+        bs = int(batch["batch_size"])
+
+        h = self.norm1(F.gelu(self._gcn_propagate(self.lin1(x), ei)))
+        h = self.drop(h)
+        h = self.norm2(h + F.gelu(self._gcn_propagate(self.lin2(h), ei)))
+
+        counts = torch.bincount(bi, minlength=bs).clamp(min=1).unsqueeze(-1).to(h.dtype)
+        pooled = torch.zeros((bs, h.size(-1)), device=h.device, dtype=h.dtype)
+        pooled.index_add_(0, bi, h)
+        pooled = pooled / counts
+        return self.head(pooled)
+
+
+def train_standard_gcn_fold(
+    train_graphs: list[dict[str, Any]],
+    val_graphs: list[dict[str, Any]],
+    holdout_graphs: list[dict[str, Any]],
+    *,
+    device: str | torch.device = "cpu",
+    epochs: int = 80,
+    lr: float = 1e-3,
+    seed: int = 42,
+) -> dict[str, np.ndarray]:
+    """Train standard GCN ablation on labeled patient graphs for one CV fold."""
+    torch.manual_seed(seed)
+    tr_lbl = [g for g in train_graphs if g["has_clinical_label"]]
+    va_lbl = [g for g in val_graphs if g["has_clinical_label"]]
+    ho_lbl = [g for g in holdout_graphs if g["has_clinical_label"]]
+
+    tr_batch = collate_spine_graphs(tr_lbl, device=device)
+    va_batch = collate_spine_graphs(va_lbl, device=device)
+    ho_batch = collate_spine_graphs(ho_lbl, device=device)
+
+    in_dim = int(tr_batch["x_rad"].size(1) + tr_batch["x_dose"].size(1) + tr_batch["x_morph"].size(1))
+    model = StandardGCNClassifier(in_dim=in_dim).to(device)
+    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=5e-3)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs))
+
+    best_loss = float("inf")
+    best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+
+    for _ in range(epochs):
+        model.train()
+        opt.zero_grad(set_to_none=True)
+        logits = model.forward_batch(tr_batch)
+        loss = compute_focal_bce_loss(logits[:, 0], tr_batch["y_frag"]) + compute_focal_bce_loss(
+            logits[:, 1], tr_batch["y_instab"]
+        )
+        loss.backward()
+        opt.step()
+        sched.step()
+
+        model.eval()
+        with torch.no_grad():
+            v_logits = model.forward_batch(va_batch)
+            v_loss = float(
+                compute_focal_bce_loss(v_logits[:, 0], va_batch["y_frag"])
+                + compute_focal_bce_loss(v_logits[:, 1], va_batch["y_instab"])
+            )
+            if v_loss < best_loss:
+                best_loss = v_loss
+                best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+
+    model.load_state_dict({k: v.to(device) for k, v in best_state.items()})
+    model.eval()
+    with torch.no_grad():
+        vp = torch.sigmoid(model.forward_batch(va_batch)).cpu().numpy()
+        hp = torch.sigmoid(model.forward_batch(ho_batch)).cpu().numpy()
+
+    return {
+        "val_frag": vp[:, 0],
+        "val_instab": vp[:, 1],
+        "ho_frag": hp[:, 0],
+        "ho_instab": hp[:, 1],
+    }
+
+
+class ResNet3DClassifier(nn.Module):
+    """Compact 3D Residual CNN baseline for volumetric spine outcome prediction."""
+
+    def __init__(self, in_channels: int = 1, base_ch: int = 16, dropout: float = 0.35) -> None:
+        super().__init__()
+        self.stem = nn.Sequential(
+            nn.Conv3d(in_channels, base_ch, kernel_size=3, stride=2, padding=1, bias=False),
+            nn.InstanceNorm3d(base_ch),
+            nn.GELU(),
+        )
+        self.blocks = nn.ModuleList()
+        chs = [base_ch, base_ch * 2, base_ch * 4, base_ch * 8]
+        for idx in range(len(chs) - 1):
+            c_in, c_out = chs[idx], chs[idx + 1]
+            self.blocks.append(
+                nn.Sequential(
+                    nn.Conv3d(c_in, c_out, kernel_size=3, stride=2, padding=1, bias=False),
+                    nn.InstanceNorm3d(c_out),
+                    nn.GELU(),
+                    nn.Conv3d(c_out, c_out, kernel_size=3, stride=1, padding=1, bias=False),
+                    nn.InstanceNorm3d(c_out),
+                    nn.GELU(),
+                )
+            )
+        feat_dim = chs[-1] * 2
+        self.head = nn.Sequential(
+            nn.Dropout(dropout),
+            nn.Linear(feat_dim, 64),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(64, 2),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = self.stem(x)
+        for blk in self.blocks:
+            h = blk(h)
+        p_avg = F.adaptive_avg_pool3d(h, 1).flatten(1)
+        p_max = F.adaptive_max_pool3d(h, 1).flatten(1)
+        return self.head(torch.cat([p_avg, p_max], dim=1))
+
+
+class SwinEncoder3DClassifier(nn.Module):
+    """3D SwinUNETR encoder transfer classifier initialized from Phase 2 checkpoint."""
+
+    def __init__(
+        self,
+        *,
+        swin_ckpt: Path | None = None,
+        patch_size: tuple[int, int, int] = (96, 96, 96),
+        dropout: float = 0.35,
+    ) -> None:
+        super().__init__()
+        self.use_monai_swin = False
+        feat_dim = 256
+        try:
+            from pi_cmgt.segmentation.backbone_trainer import build_segmentation_model
+
+            seg_net = build_segmentation_model(
+                arch="swinunetr", in_channels=2, out_channels=4, patch_size=patch_size
+            )
+            if swin_ckpt is not None and swin_ckpt.exists():
+                state = torch.load(swin_ckpt, map_location="cpu", weights_only=True)
+                seg_net.load_state_dict(state, strict=False)
+            self.swin_vit = seg_net.swinViT
+            self.normalize_flag = getattr(seg_net, "normalize", True)
+            with torch.no_grad():
+                dummy = torch.zeros((1, 2, *patch_size), dtype=torch.float32)
+                hs = self.swin_vit(dummy, self.normalize_flag)
+                feat_dim = int(hs[-1].shape[1]) * 2
+            self.use_monai_swin = True
+        except Exception as exc:
+            logger.warning("Using compact 3D vision backbone fallback (%s)", exc)
+            self.proxy_encoder = ResNet3DClassifier(in_channels=2, base_ch=16, dropout=dropout)
+
+        if self.use_monai_swin:
+            self.head = nn.Sequential(
+                nn.Dropout(dropout),
+                nn.Linear(feat_dim, 64),
+                nn.GELU(),
+                nn.Dropout(dropout),
+                nn.Linear(64, 2),
+            )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # x comes as (B, 1, D, H, W) CT -> expand cleanly into 2-ch [CT, zeros]
+        if x.size(1) == 1:
+            x = torch.cat([x, torch.zeros_like(x)], dim=1)
+        if not self.use_monai_swin:
+            return self.proxy_encoder(x)
+        hs = self.swin_vit(x, self.normalize_flag)
+        top = hs[-1]
+        p_avg = F.adaptive_avg_pool3d(top, 1).flatten(1)
+        p_max = F.adaptive_max_pool3d(top, 1).flatten(1)
+        return self.head(torch.cat([p_avg, p_max], dim=1))
+
+
+def _load_patient_ct_tensor(
+    npz_path: Path,
+    *,
+    target_shape: tuple[int, int, int],
+) -> torch.Tensor:
+    with np.load(npz_path) as data:
+        img = data["image"].astype(np.float32, copy=False)
+    t = torch.from_numpy(img[None, None, ...])
+    resized = F.interpolate(t, size=target_shape, mode="trilinear", align_corners=False)
+    return resized[0]  # (1, D, H, W)
+
+
+def train_3d_vision_baseline_fold(
+    data_root: Path,
+    train_graphs: list[dict[str, Any]],
+    val_graphs: list[dict[str, Any]],
+    holdout_graphs: list[dict[str, Any]],
+    *,
+    backbone: str,
+    fold_id: int,
+    device: str | torch.device = "cpu",
+    epochs: int = 25,
+    lr: float = 2e-4,
+    seed: int = 42,
+) -> dict[str, np.ndarray]:
+    """Train end-to-end 3D CNN (3D ResNet or Phase-2 Swin-Encoder) on cropped CT volumes."""
+    torch.manual_seed(seed)
+    crop_dir = Path(data_root) / "preprocessed" / "seg_crop_cache"
+
+    tr_lbl = [g for g in train_graphs if g["has_clinical_label"]]
+    va_lbl = [g for g in val_graphs if g["has_clinical_label"]]
+    ho_lbl = [g for g in holdout_graphs if g["has_clinical_label"]]
+
+    target_shape = (64, 64, 64) if backbone == "resnet3d" else (96, 96, 96)
+
+    def _find_npz(pid: str) -> Path | None:
+        matches = sorted(crop_dir.glob(f"{pid}__*.npz"))
+        return matches[0] if matches else None
+
+    def _load_split(graphs: list[dict[str, Any]]) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        xs: list[torch.Tensor] = []
+        yf: list[float] = []
+        yi: list[float] = []
+        for g in graphs:
+            p = _find_npz(str(g["patient_id"]))
+            if p is not None and p.exists():
+                xs.append(_load_patient_ct_tensor(p, target_shape=target_shape))
+            else:
+                xs.append(torch.zeros((1, *target_shape), dtype=torch.float32))
+            yf.append(float(g["y_frag"]))
+            yi.append(float(g["y_instab"]))
+        return (
+            torch.stack(xs, dim=0),
+            torch.tensor(yf, dtype=torch.float32),
+            torch.tensor(yi, dtype=torch.float32),
+        )
+
+    X_tr, yf_tr, yi_tr = _load_split(tr_lbl)
+    X_va, yf_va, yi_va = _load_split(va_lbl)
+    X_ho, _, _ = _load_split(ho_lbl)
+
+    if backbone == "resnet3d":
+        model: nn.Module = ResNet3DClassifier(in_channels=1).to(device)
+    else:
+        ckpt = Path(data_root) / "checkpoints" / "segmentation" / f"seg_swinunetr_fold_{fold_id}_best.pt"
+        model = SwinEncoder3DClassifier(swin_ckpt=ckpt, patch_size=target_shape).to(device)
+        # Keep early Swin stages frozen for stable small-N transfer learning
+        if getattr(model, "use_monai_swin", False):
+            for p in model.swin_vit.parameters():
+                p.requires_grad = False
+            if hasattr(model.swin_vit, "layers4"):
+                for p in model.swin_vit.layers4.parameters():
+                    p.requires_grad = True
+            elif hasattr(model.swin_vit, "layers") and len(model.swin_vit.layers) > 0:
+                for p in model.swin_vit.layers[-1].parameters():
+                    p.requires_grad = True
+
+    opt = torch.optim.AdamW(
+        [p for p in model.parameters() if p.requires_grad], lr=lr, weight_decay=1e-3
+    )
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs))
+    use_amp = str(device) == "cuda" or (isinstance(device, torch.device) and device.type == "cuda")
+
+    best_loss = float("inf")
+    best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+    rng = np.random.default_rng(seed)
+
+    batch_sz = 4 if backbone == "resnet3d" else 2
+    for _ in range(epochs):
+        model.train()
+        perm = rng.permutation(len(X_tr))
+        for start in range(0, len(perm), batch_sz):
+            idx = perm[start : start + batch_sz]
+            bx = X_tr[idx].to(device)
+            # Lightweight 3D flip augmentation
+            if rng.random() < 0.5:
+                bx = torch.flip(bx, dims=[2])
+            byf = yf_tr[idx].to(device)
+            byi = yi_tr[idx].to(device)
+            opt.zero_grad(set_to_none=True)
+            if use_amp:
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                    out = model(bx)
+                    loss = compute_focal_bce_loss(out[:, 0], byf) + compute_focal_bce_loss(out[:, 1], byi)
+            else:
+                out = model(bx)
+                loss = compute_focal_bce_loss(out[:, 0], byf) + compute_focal_bce_loss(out[:, 1], byi)
+            loss.backward()
+            opt.step()
+        sched.step()
+
+        model.eval()
+        v_losses: list[float] = []
+        with torch.no_grad():
+            for s in range(0, len(X_va), batch_sz):
+                vx = X_va[s : s + batch_sz].to(device)
+                vyf = yf_va[s : s + batch_sz].to(device)
+                vyi = yi_va[s : s + batch_sz].to(device)
+                if use_amp:
+                    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                        vo = model(vx)
+                else:
+                    vo = model(vx)
+                vl = compute_focal_bce_loss(vo[:, 0].float(), vyf) + compute_focal_bce_loss(
+                    vo[:, 1].float(), vyi
+                )
+                v_losses.append(float(vl.cpu()))
+        mean_vl = float(np.mean(v_losses)) if v_losses else 0.0
+        if mean_vl < best_loss:
+            best_loss = mean_vl
+            best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+
+    model.load_state_dict({k: v.to(device) for k, v in best_state.items()})
+    model.eval()
+
+    def _predict_tensor(X_eval: torch.Tensor) -> np.ndarray:
+        preds: list[np.ndarray] = []
+        with torch.no_grad():
+            for s in range(0, len(X_eval), batch_sz):
+                ex = X_eval[s : s + batch_sz].to(device)
+                if use_amp:
+                    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                        eo = model(ex)
+                else:
+                    eo = model(ex)
+                preds.append(torch.sigmoid(eo.float()).cpu().numpy())
+        return np.vstack(preds) if preds else np.empty((0, 2), dtype=np.float32)
+
+    vp = _predict_tensor(X_va)
+    hp = _predict_tensor(X_ho)
+    del model, opt, X_tr, X_va, X_ho
+    if use_amp:
+        torch.cuda.empty_cache()
+
+    return {
+        "val_frag": vp[:, 0],
+        "val_instab": vp[:, 1],
+        "ho_frag": hp[:, 0],
+        "ho_instab": hp[:, 1],
+    }

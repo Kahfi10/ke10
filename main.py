@@ -1,8 +1,8 @@
 """Default UNISMUH ComputeHub repository entrypoint (`python main.py`).
 
-Defaults to Phase 3 end-to-end pipeline (OpenKBP RTDOSE Calibration + Virtual
-Dosiomics EQD2 + Trabecular-to-Canal Spatial Graphs). Override target module via
-PI_CMGT_ENTRYPOINT if needed (e.g., 'job_phase1_finalize', 'job_phase2', 'job_phase3').
+Defaults to Phase 4 end-to-end pipeline (Full PI-CMGT + 6 SOTA/Ablation Models,
+Table 4 DeLong/McNemar, XAI, & Counterfactual Simulation). Override target module via
+PI_CMGT_ENTRYPOINT if needed (e.g., 'job_phase2', 'job_phase3', 'job_phase4').
 """
 
 from __future__ import annotations
@@ -23,7 +23,7 @@ for path_str in (str(REPO_ROOT), str(SRC_DIR)):
 
 
 def main() -> int:
-    target_name = os.environ.get("PI_CMGT_ENTRYPOINT", "job_phase3").strip()
+    target_name = os.environ.get("PI_CMGT_ENTRYPOINT", "job_phase4").strip()
     mod = importlib.import_module(target_name)
     return int(mod.run())
 
