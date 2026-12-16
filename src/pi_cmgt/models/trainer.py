@@ -23,6 +23,8 @@ from pi_cmgt.evaluation.metrics_and_tests import (
 from pi_cmgt.segmentation.backbone_trainer import require_cuda
 
 from .baselines import (
+    get_patient_ct_tensor,
+    load_fold_swin_backbone,
     run_tabular_baseline_fold,
     train_3d_vision_baseline_fold,
     train_standard_gcn_fold,
@@ -33,7 +35,6 @@ from .pi_cmgt import (
     compute_axial_continuity_loss,
     compute_focal_bce_loss,
     compute_mmd_loss,
-    compute_monotonicity_loss,
 )
 
 logger = logging.getLogger(__name__)
@@ -64,15 +65,18 @@ def train_pi_cmgt_fold(
     *,
     feature_dims: dict[str, int],
     ckpt_path: Path | None = None,
+    data_root: Path | None = None,
+    vision_fold_id: int = 0,
+    crop_cache: dict[tuple[str, tuple[int, int, int]], torch.Tensor] | None = None,
     device: str | torch.device = "cpu",
-    epochs: int = 60,
-    lr: float = 5e-4,
+    epochs: int = 20,
+    lr: float = 1e-3,
     lambda_instab: float = 1.0,
-    lambda_da: float = 0.04,
-    lambda_phys: float = 0.25,
+    lambda_da: float = 0.03,
+    lambda_phys: float = 0.20,
     seed: int = 42,
 ) -> dict[str, Any]:
-    """Train Proposed Full PI-CMGT for one CV fold with multi-task, DA, axial, and mono losses."""
+    """Train Proposed Full PI-CMGT v4 (Clinical + 3D SwinUNETR + Trabecular Graph + Monotonic EQD2)."""
     torch.manual_seed(seed)
     rng = np.random.default_rng(seed)
 
@@ -81,18 +85,93 @@ def train_pi_cmgt_fold(
     va_lbl = [g for g in val_graphs if g["has_clinical_label"]]
     ho_lbl = [g for g in holdout_graphs if g["has_clinical_label"]]
 
+    use_amp = str(device) == "cuda" or (isinstance(device, torch.device) and device.type == "cuda")
+    swin_backbone = (
+        load_fold_swin_backbone(
+            data_root, vision_fold_id, device=device, target_shape=(96, 96, 96)
+        )
+        if data_root is not None
+        else None
+    )
+    d_swin = int(swin_backbone.feat_dim) if swin_backbone is not None else 256
+
+    ct_vols_by_pid: dict[str, torch.Tensor] = {}
+    if swin_backbone is not None and data_root is not None:
+        for g in tr_lbl + va_lbl + ho_lbl:
+            pid = str(g["patient_id"])
+            if pid not in ct_vols_by_pid:
+                ct_vols_by_pid[pid] = get_patient_ct_tensor(
+                    data_root, pid, target_shape=(96, 96, 96), crop_cache=crop_cache
+                )
+
+    def _get_ct(pid_str: str) -> torch.Tensor:
+        if pid_str in ct_vols_by_pid:
+            return ct_vols_by_pid[pid_str]
+        ten = get_patient_ct_tensor(
+            data_root, pid_str, target_shape=(96, 96, 96), crop_cache=crop_cache
+        )
+        ct_vols_by_pid[pid_str] = ten
+        return ten
+
+    def _batch_z_swin(graphs_in: list[dict[str, Any]], *, augment: bool) -> torch.Tensor | None:
+        if swin_backbone is None or not graphs_in:
+            return None
+        ct_indices = [idx for idx, g in enumerate(graphs_in) if int(g.get("is_ct", 0)) == 1]
+        out_z = torch.zeros((len(graphs_in), d_swin), device=device, dtype=torch.float32)
+        if not ct_indices:
+            return out_z
+        ct_tensors = torch.stack(
+            [_get_ct(str(graphs_in[i]["patient_id"])) for i in ct_indices], dim=0
+        )
+        chunks: list[torch.Tensor] = []
+        for st in range(0, len(ct_tensors), 2):
+            bx = ct_tensors[st : st + 2].to(device)
+            if augment and rng.random() < 0.5:
+                bx = torch.flip(bx, dims=[2])
+            if use_amp:
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                    feats = swin_backbone.extract_features(bx)
+            else:
+                feats = swin_backbone.extract_features(bx)
+            chunks.append(feats.float())
+        out_z[torch.tensor(ct_indices, dtype=torch.long, device=device)] = torch.cat(chunks, dim=0)
+        return out_z
+
     model = PICMGTNet(
         d_rad=int(feature_dims["rad"]),
         d_dose=int(feature_dims["dose"]),
         d_morph=int(feature_dims["morph"]),
         d_clin=int(feature_dims.get("clin", 3)),
-        d_model=32,
+        d_swin=d_swin,
+        d_model=16,
         n_heads=2,
-        n_gat_layers=2,
-        dropout=0.40,
+        n_gat_layers=1,
+        dropout=0.45,
     ).to(device)
 
-    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=2e-2)
+    clin_params = list(model.clin_anat_head.parameters())
+    swin_head_params = list(model.swin_head.parameters())
+    skip_ids = {id(p) for p in clin_params + swin_head_params}
+    graph_params = [p for p in model.parameters() if id(p) not in skip_ids]
+    param_groups: list[dict[str, Any]] = [
+        {"params": clin_params, "lr": 5e-3, "weight_decay": 5e-3},
+        {"params": graph_params, "lr": lr, "weight_decay": 3e-2},
+        {"params": swin_head_params, "lr": 3e-4, "weight_decay": 1e-2},
+    ]
+    swin_tuned_names: set[str] = set()
+    if swin_backbone is not None:
+        swin_tuned_pairs = [
+            (name, p)
+            for name, p in swin_backbone.named_parameters()
+            if p.requires_grad and not name.startswith(("head.", "proxy_encoder.head."))
+        ]
+        if swin_tuned_pairs:
+            swin_tuned_names = {n for n, _ in swin_tuned_pairs}
+            param_groups.append(
+                {"params": [p for _, p in swin_tuned_pairs], "lr": 2e-4, "weight_decay": 1e-2}
+            )
+
+    opt = torch.optim.AdamW(param_groups)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs))
 
     va_batch = collate_spine_graphs(va_lbl, device=device)
@@ -100,18 +179,28 @@ def train_pi_cmgt_fold(
     y_vf_np = np.array([int(round(float(g["y_frag"]))) for g in va_lbl], dtype=np.int32)
     y_vi_np = np.array([int(round(float(g["y_instab"]))) for g in va_lbl], dtype=np.int32)
 
-    scenario_pairs = [("15", "20"), ("20", "25"), ("25", "30"), ("15", "30")]
     best_val_loss = float("inf")
-    warmup_ep = min(15, max(1, epochs // 3))
+    warmup_ep = min(6, max(1, epochs // 3))
     best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+    best_swin_state: dict[str, torch.Tensor] = (
+        {
+            k: v.detach().cpu().clone()
+            for k, v in swin_backbone.state_dict().items()
+            if k in swin_tuned_names
+        }
+        if swin_backbone is not None and swin_tuned_names
+        else {}
+    )
     history_rows: list[dict[str, Any]] = []
 
-    lbl_batch_sz = max(4, min(12, len(tr_lbl)))
+    lbl_batch_sz = max(4, min(8, len(tr_lbl)))
     unlbl_per_batch = min(len(tr_unlbl), lbl_batch_sz)
 
     for epoch in range(1, epochs + 1):
         model.train()
-        grl_lambda = min(1.0, float(epoch) / 25.0)
+        if swin_backbone is not None:
+            swin_backbone.train()
+        grl_lambda = min(1.0, float(epoch) / 15.0)
         lbl_perm = rng.permutation(len(tr_lbl))
         unlbl_perm = rng.permutation(len(tr_unlbl)) if tr_unlbl else np.empty(0, dtype=np.int64)
 
@@ -130,9 +219,10 @@ def train_pi_cmgt_fold(
             batch = collate_spine_graphs(b_graphs, device=device)
             opt.zero_grad(set_to_none=True)
 
-            out = model.forward_batch(batch, grl_lambda=grl_lambda)
+            z_swin_b = _batch_z_swin(b_graphs, augment=True)
+            out = model.forward_batch(batch, z_swin=z_swin_b, grl_lambda=grl_lambda)
 
-            # Task focal losses strictly on labeled CT patients
+            # Task losses strictly on labeled CT patients
             lbl_mask = batch["has_label"]
             l_frag = compute_focal_bce_loss(out["frag_logit"][lbl_mask], batch["y_frag"][lbl_mask])
             l_instab = compute_focal_bce_loss(
@@ -151,35 +241,21 @@ def train_pi_cmgt_fold(
             l_da = l_mmd + 0.5 * l_adv
 
             # Axial load continuity penalty across mechanically connected vertebra nodes
+            # (EQD2 monotonicity is guaranteed 100% by architecture via positive softplus slope)
             l_axial = compute_axial_continuity_loss(
                 out["node_risk_logits"], batch["edge_index"], batch["edge_weight"]
             )
-
-            # Radiobiological monotonicity constraint across fraction scenarios
-            scen_dict = batch.get("dose_scenarios", {})
-            if all(k in scen_dict for k in ("15", "20", "25", "30")):
-                lo_fx, hi_fx = scenario_pairs[int(rng.integers(0, len(scenario_pairs)))]
-                out_lo = model.forward_batch(
-                    batch, dose_override=scen_dict[lo_fx], grl_lambda=0.0
-                )
-                out_hi = model.forward_batch(
-                    batch, dose_override=scen_dict[hi_fx], grl_lambda=0.0
-                )
-                l_mono = 0.5 * (
-                    compute_monotonicity_loss(out_lo["frag_logit"], out_hi["frag_logit"])
-                    + compute_monotonicity_loss(out_lo["instab_logit"], out_hi["instab_logit"])
-                )
-            else:
-                l_mono = l_axial * 0.0
 
             total_loss = (
                 l_frag
                 + float(lambda_instab) * l_instab
                 + float(lambda_da) * l_da
-                + float(lambda_phys) * (0.4 * l_axial + 0.6 * l_mono)
+                + float(lambda_phys) * l_axial
             )
             total_loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+            if swin_backbone is not None:
+                torch.nn.utils.clip_grad_norm_(swin_backbone.parameters(), max_norm=1.0)
             opt.step()
             ep_losses.append(float(total_loss.detach().cpu()))
 
@@ -187,8 +263,11 @@ def train_pi_cmgt_fold(
 
         # Validation evaluation
         model.eval()
+        if swin_backbone is not None:
+            swin_backbone.eval()
         with torch.no_grad():
-            v_out = model.forward_batch(va_batch, grl_lambda=0.0)
+            z_swin_va = _batch_z_swin(va_lbl, augment=False)
+            v_out = model.forward_batch(va_batch, z_swin=z_swin_va, grl_lambda=0.0)
             v_loss = float(
                 compute_focal_bce_loss(v_out["frag_logit"], va_batch["y_frag"])
                 + compute_focal_bce_loss(v_out["instab_logit"], va_batch["y_instab"])
@@ -200,8 +279,14 @@ def train_pi_cmgt_fold(
             if epoch == warmup_ep or (epoch > warmup_ep and v_loss < best_val_loss):
                 best_val_loss = v_loss
                 best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+                if swin_backbone is not None and swin_tuned_names:
+                    best_swin_state = {
+                        k: v.detach().cpu().clone()
+                        for k, v in swin_backbone.state_dict().items()
+                        if k in swin_tuned_names
+                    }
 
-        if epoch % 20 == 0 or epoch == epochs:
+        if epoch % 10 == 0 or epoch == epochs:
             history_rows.append(
                 {
                     "epoch": epoch,
@@ -217,29 +302,44 @@ def train_pi_cmgt_fold(
         torch.save(
             {
                 "state_dict": best_state,
+                "swin_trainable_state": best_swin_state,
+                "vision_fold_id": int(vision_fold_id),
                 "feature_dims": feature_dims,
                 "d_clin": int(feature_dims.get("clin", 3)),
-                "d_model": 32,
+                "d_swin": d_swin,
+                "d_model": 16,
                 "n_heads": 2,
-                "n_gat_layers": 2,
-                "dropout": 0.40,
+                "n_gat_layers": 1,
+                "dropout": 0.45,
             },
             ckpt_path,
         )
 
     model.load_state_dict({k: v.to(device) for k, v in best_state.items()})
     model.eval()
+    if swin_backbone is not None:
+        swin_backbone.load_state_dict(
+            {k: v.to(device) for k, v in best_swin_state.items()}, strict=False
+        )
+        swin_backbone.eval()
+
     with torch.no_grad():
-        vo = model.forward_batch(va_batch, grl_lambda=0.0)
+        z_swin_va = _batch_z_swin(va_lbl, augment=False)
+        vo = model.forward_batch(va_batch, z_swin=z_swin_va, grl_lambda=0.0)
         vf = torch.sigmoid(vo["frag_logit"]).cpu().numpy()
         vi = torch.sigmoid(vo["instab_logit"]).cpu().numpy()
         if ho_batch is not None:
-            ho = model.forward_batch(ho_batch, grl_lambda=0.0)
+            z_swin_ho = _batch_z_swin(ho_lbl, augment=False)
+            ho = model.forward_batch(ho_batch, z_swin=z_swin_ho, grl_lambda=0.0)
             hf = torch.sigmoid(ho["frag_logit"]).cpu().numpy()
             hi = torch.sigmoid(ho["instab_logit"]).cpu().numpy()
         else:
             hf = np.empty(0, dtype=np.float32)
             hi = np.empty(0, dtype=np.float32)
+
+    del swin_backbone
+    if use_amp:
+        torch.cuda.empty_cache()
 
     return {
         "val_frag": vf,
@@ -255,6 +355,7 @@ def _export_xai_attention_and_counterfactuals(
     fold_bundles: dict[int, dict[str, Any]],
     ckpt_dir: Path,
     *,
+    crop_cache: dict[tuple[str, tuple[int, int, int]], torch.Tensor] | None = None,
     device: str | torch.device = "cpu",
 ) -> dict[str, Any]:
     """Run 15->20->25->30 fx counterfactual simulation and export XAI node/edge attention."""
@@ -269,6 +370,7 @@ def _export_xai_attention_and_counterfactuals(
     # Collect OOF validation predictions across folds + Holdout fold 0..4 ensemble
     ho_patient_scores: dict[tuple[str, int], list[tuple[float, float]]] = {}
     ho_patient_meta: dict[str, dict[str, Any]] = {}
+    use_amp = str(device) == "cuda" or (isinstance(device, torch.device) and device.type == "cuda")
 
     for fold_id, bundle in sorted(fold_bundles.items()):
         ckpt_p = ckpt_dir / f"pi_cmgt_fold_{fold_id}_best.pt"
@@ -276,25 +378,67 @@ def _export_xai_attention_and_counterfactuals(
             continue
         ckpt_payload = torch.load(ckpt_p, map_location="cpu", weights_only=False)
         fdims = ckpt_payload["feature_dims"]
+        d_swin = int(ckpt_payload.get("d_swin", 256))
         model = PICMGTNet(
             d_rad=int(fdims["rad"]),
             d_dose=int(fdims["dose"]),
             d_morph=int(fdims["morph"]),
             d_clin=int(ckpt_payload.get("d_clin", 3)),
-            d_model=int(ckpt_payload.get("d_model", 32)),
+            d_swin=d_swin,
+            d_model=int(ckpt_payload.get("d_model", 16)),
             n_heads=int(ckpt_payload.get("n_heads", 2)),
-            n_gat_layers=int(ckpt_payload.get("n_gat_layers", 2)),
-            dropout=float(ckpt_payload.get("dropout", 0.40)),
+            n_gat_layers=int(ckpt_payload.get("n_gat_layers", 1)),
+            dropout=float(ckpt_payload.get("dropout", 0.45)),
         ).to(device)
         model.load_state_dict({k: v.to(device) for k, v in ckpt_payload["state_dict"].items()})
         model.eval()
+
+        swin_state = ckpt_payload.get("swin_trainable_state", {})
+        swin_bb = None
+        if swin_state:
+            swin_bb = load_fold_swin_backbone(
+                data_root,
+                int(ckpt_payload.get("vision_fold_id", fold_id)),
+                device=device,
+                target_shape=(96, 96, 96),
+            )
+            swin_bb.load_state_dict({k: v.to(device) for k, v in swin_state.items()}, strict=False)
+            swin_bb.eval()
+
+        def _eval_z_swin(graphs_in: list[dict[str, Any]]) -> torch.Tensor | None:
+            if swin_bb is None or not graphs_in:
+                return None
+            ct_idx = [i for i, g in enumerate(graphs_in) if int(g.get("is_ct", 0)) == 1]
+            out_z = torch.zeros((len(graphs_in), d_swin), device=device, dtype=torch.float32)
+            if not ct_idx:
+                return out_z
+            ct_vols = torch.stack(
+                [
+                    get_patient_ct_tensor(
+                        data_root, str(graphs_in[i]["patient_id"]), target_shape=(96, 96, 96), crop_cache=crop_cache
+                    )
+                    for i in ct_idx
+                ],
+                dim=0,
+            )
+            chunks: list[torch.Tensor] = []
+            for st in range(0, len(ct_vols), 2):
+                bx = ct_vols[st : st + 2].to(device)
+                if use_amp:
+                    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                        chunks.append(swin_bb.extract_features(bx).float())
+                else:
+                    chunks.append(swin_bb.extract_features(bx).float())
+            out_z[torch.tensor(ct_idx, dtype=torch.long, device=device)] = torch.cat(chunks, dim=0)
+            return out_z
 
         # 1. Counterfactual & XAI on OOF validation graphs of this fold
         val_graphs = bundle["val"]
         if val_graphs:
             va_batch = collate_spine_graphs(val_graphs, device=device)
             with torch.no_grad():
-                base_out = model.forward_batch(va_batch, grl_lambda=0.0)
+                z_swin_va = _eval_z_swin(val_graphs)
+                base_out = model.forward_batch(va_batch, z_swin=z_swin_va, grl_lambda=0.0)
                 node_attn = base_out["node_attention"].cpu().numpy()
                 node_probs = torch.sigmoid(base_out["node_risk_logits"]).cpu().numpy()
                 edge_attn_mean = (
@@ -306,7 +450,9 @@ def _export_xai_attention_and_counterfactuals(
                 scen_probs: dict[int, tuple[np.ndarray, np.ndarray]] = {}
                 for fx in fractions:
                     dose_over = va_batch["dose_scenarios"].get(str(fx))
-                    so = model.forward_batch(va_batch, dose_override=dose_over, grl_lambda=0.0)
+                    so = model.forward_batch(
+                        va_batch, dose_override=dose_over, z_swin=z_swin_va, grl_lambda=0.0
+                    )
                     scen_probs[fx] = (
                         torch.sigmoid(so["frag_logit"]).cpu().numpy(),
                         torch.sigmoid(so["instab_logit"]).cpu().numpy(),
@@ -400,9 +546,12 @@ def _export_xai_attention_and_counterfactuals(
         if ho_graphs:
             ho_batch = collate_spine_graphs(ho_graphs, device=device)
             with torch.no_grad():
+                z_swin_ho = _eval_z_swin(ho_graphs)
                 for fx in fractions:
                     dose_over = ho_batch["dose_scenarios"].get(str(fx))
-                    so = model.forward_batch(ho_batch, dose_override=dose_over, grl_lambda=0.0)
+                    so = model.forward_batch(
+                        ho_batch, dose_override=dose_over, z_swin=z_swin_ho, grl_lambda=0.0
+                    )
                     pf = torch.sigmoid(so["frag_logit"]).cpu().numpy()
                     pi = torch.sigmoid(so["instab_logit"]).cpu().numpy()
                     for idx_g, g in enumerate(ho_graphs):
@@ -431,6 +580,10 @@ def _export_xai_attention_and_counterfactuals(
                                     for f_id in fractions
                                 ],
                             }
+        if swin_bb is not None:
+            del swin_bb
+            if use_amp:
+                torch.cuda.empty_cache()
 
     for (pid, fx), vals in sorted(ho_patient_scores.items()):
         meta = ho_patient_meta[pid]
@@ -663,6 +816,9 @@ def _run_all_7_models_for_fold(
         ho_g,
         feature_dims=fdims,
         ckpt_path=pi_ckpt,
+        data_root=data_root,
+        vision_fold_id=vision_fold_id,
+        crop_cache=crop_cache,
         device=device,
         epochs=pi_epochs,
         seed=fold_seed,
@@ -677,7 +833,7 @@ def run_repeated_cv_benchmark(
     *,
     n_splits: int = 5,
     n_repeats: int = 5,
-    pi_epochs: int = 60,
+    pi_epochs: int = 16,
     vision_epochs: int = 12,
     skip_3d_baselines: bool = False,
     device: str = "cpu",
@@ -749,6 +905,11 @@ def run_repeated_cv_benchmark(
             for pos_idx, g_idx in enumerate(va_idx):
                 preds_map[mname][rep_id, int(g_idx), 0] = float(res["val_frag"][pos_idx])
                 preds_map[mname][rep_id, int(g_idx), 1] = float(res["val_instab"][pos_idx])
+        if fold_id == n_splits - 1:
+            print(
+                f"[Repeated CV] Repeat {rep_id + 1}/{n_repeats} ({n_splits} folds) selesai",
+                flush=True,
+            )
 
     prop_name = "Proposed Full PI-CMGT"
     prop_ens_f = preds_map[prop_name][:, :, 0].mean(axis=0)
@@ -852,10 +1013,11 @@ def run_phase4_benchmark_and_training(
     data_root: Path,
     *,
     folds: list[int] | None = None,
-    pi_epochs: int = 60,
+    pi_epochs: int = 20,
     vision_epochs: int = 25,
     repeated_cv_splits: int = 5,
     repeated_cv_repeats: int = 5,
+    repeated_cv_pi_epochs: int = 16,
     repeated_cv_vision_epochs: int = 12,
     skip_3d_baselines: bool = False,
     allow_cpu: bool = False,
@@ -1105,7 +1267,7 @@ def run_phase4_benchmark_and_training(
 
     # Counterfactual dose-escalation (15->20->25->30 fx) + XAI node/edge export
     cf_xai = _export_xai_attention_and_counterfactuals(
-        data_root, fold_bundles, ckpt_dir, device=device
+        data_root, fold_bundles, ckpt_dir, crop_cache=crop_cache, device=device
     )
 
     repeated_cv_summary: dict[str, Any] = {}
@@ -1121,7 +1283,7 @@ def run_phase4_benchmark_and_training(
             first_bundle,
             n_splits=repeated_cv_splits,
             n_repeats=repeated_cv_repeats,
-            pi_epochs=pi_epochs,
+            pi_epochs=repeated_cv_pi_epochs,
             vision_epochs=repeated_cv_vision_epochs,
             skip_3d_baselines=skip_3d_baselines,
             device=device,

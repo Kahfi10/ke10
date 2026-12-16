@@ -378,8 +378,21 @@ def build_fold_spine_graphs(
             continue
 
         raw_sel = list(json.loads(sel_json.read_text(encoding="utf-8"))["selected_features"])
-        # Remove scan-FOV-confounded shape size/flatness features when intensity/texture exist
-        rad_cols = [c for c in raw_sel if "shape_" not in c] or raw_sel
+        # Remove scan-FOV shape features & noisy high-order GLRLM/GLSZM, retaining core attenuation/texture
+        non_shape = [c for c in raw_sel if "shape_" not in c] or raw_sel
+        core_suffixes = (
+            "firstorder_Mean",
+            "firstorder_10Percentile",
+            "firstorder_90Percentile",
+            "firstorder_Entropy",
+            "firstorder_InterquartileRange",
+            "glcm_Contrast",
+            "glcm_Homogeneity",
+            "ngtdm_Busyness",
+            "ngtdm_Contrast",
+        )
+        core_cols = [c for c in non_shape if any(c.endswith(suf) for suf in core_suffixes)]
+        rad_cols = core_cols if len(core_cols) >= 3 else non_shape
         tr_df = pd.read_csv(tr_csv).merge(
             dos_df, on=["patient_id", "node_name"], how="left", suffixes=("", "_dos")
         )

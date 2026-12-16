@@ -142,12 +142,17 @@ def test_pi_cmgt_architecture_losses_and_fov_masking() -> None:
     g2 = _make_synthetic_graph(
         "P2", is_ct=False, has_label=False, y_frag=0, y_instab=0, n_nodes=7, d_rad=8, d_dose=12, d_morph=5, rng=rng
     )
+    g1["x_clin"] = torch.tensor([0.5, 1.0, -0.2], dtype=torch.float32)
+    g1["has_clin_meta"] = True
     # Mask one out-of-FOV node to test sub-graph masking stability
     g2["node_visibility_mask"][-1] = 0.0
 
     batch = collate_spine_graphs([g1, g2], device="cpu")
-    model = PICMGTNet(d_rad=8, d_dose=12, d_morph=5, d_model=32, n_heads=4, n_gat_layers=2)
-    out = model.forward_batch(batch, grl_lambda=0.5)
+    model = PICMGTNet(
+        d_rad=8, d_dose=12, d_morph=5, d_clin=3, d_swin=32, d_model=16, n_heads=2, n_gat_layers=1
+    )
+    z_swin = torch.randn((2, 32), dtype=torch.float32)
+    out = model.forward_batch(batch, z_swin=z_swin, grl_lambda=0.5)
 
     assert out["frag_logit"].shape == (2,)
     assert out["instab_logit"].shape == (2,)
@@ -243,10 +248,11 @@ def test_phase4_end_to_end_7_models_table4_counterfactual_and_cli(tmp_path: Path
     summary = run_phase4_benchmark_and_training(
         data_root,
         folds=[0, 1],
-        pi_epochs=18,
+        pi_epochs=6,
         vision_epochs=2,
         repeated_cv_splits=2,
         repeated_cv_repeats=2,
+        repeated_cv_pi_epochs=4,
         repeated_cv_vision_epochs=2,
         skip_3d_baselines=False,
         allow_cpu=True,
@@ -275,13 +281,13 @@ def test_phase4_end_to_end_7_models_table4_counterfactual_and_cli(tmp_path: Path
     job_mod = importlib.import_module("job_phase4")
     cli_mod = importlib.import_module("scripts.run_phase4")
     with patch.object(job_mod, "ensure_phase4_packages"), patch.object(
-        job_mod, "ensure_phase4_v3_clean_graphs", return_value=False
+        job_mod, "ensure_phase4_v4_clean_graphs", return_value=False
     ), patch.object(cli_mod, "main", return_value=0) as mock_cli:
         assert job_mod.run() == 0
     mock_cli.assert_called_once_with([])
 
 
-def test_job_phase4_v3_migration_helper(tmp_path: Path) -> None:
+def test_job_phase4_v4_migration_helper(tmp_path: Path) -> None:
     job_mod = importlib.import_module("job_phase4")
     graph_dir = tmp_path / "outputs" / "phase3" / "graphs"
     out_dir = tmp_path / "outputs" / "phase4"
@@ -295,13 +301,13 @@ def test_job_phase4_v3_migration_helper(tmp_path: Path) -> None:
     (ckpt_dir / "pi_cmgt_fold_0_best.pt").write_bytes(b"stale")
 
     with patch("pi_cmgt.graph.spine_graph.build_fold_spine_graphs") as mock_build:
-        assert job_mod.ensure_phase4_v3_clean_graphs(tmp_path) is True
+        assert job_mod.ensure_phase4_v4_clean_graphs(tmp_path) is True
     mock_build.assert_called_once_with(tmp_path, overwrite=True)
     assert not out_dir.exists()
     assert not ckpt_dir.exists()
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    (out_dir / ".phase4_v3_ready").write_text("v3\n", encoding="utf-8")
+    (out_dir / ".phase4_v4_ready").write_text("v4\n", encoding="utf-8")
     with patch("pi_cmgt.graph.spine_graph.build_fold_spine_graphs") as mock_build:
-        assert job_mod.ensure_phase4_v3_clean_graphs(tmp_path) is False
+        assert job_mod.ensure_phase4_v4_clean_graphs(tmp_path) is False
     mock_build.assert_not_called()

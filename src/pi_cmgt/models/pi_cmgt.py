@@ -146,14 +146,16 @@ class PICMGTNet(nn.Module):
         d_morph: int,
         *,
         d_clin: int = 3,
-        d_model: int = 32,
+        d_swin: int = 256,
+        d_model: int = 16,
         n_heads: int = 2,
-        n_gat_layers: int = 2,
-        dropout: float = 0.40,
+        n_gat_layers: int = 1,
+        dropout: float = 0.45,
     ) -> None:
         super().__init__()
         self.d_model = d_model
         self.d_clin = d_clin
+        self.d_swin = d_swin
 
         # Disentangled Cross-Modality Radiomics Stems (CT vs MRI -> Shared Latent Space)
         self.ct_rad_enc = nn.Sequential(
@@ -240,7 +242,15 @@ class PICMGTNet(nn.Module):
             nn.Linear(max(8, d_model // 2), 2),
         )
         self.mono_slope_raw = nn.Parameter(torch.full((2,), -0.5))
-        self.clin_head = nn.Linear(d_clin, 2, bias=False)
+        self.clin_anat_head = nn.Linear(d_clin + 2, 2)
+        self.swin_head = nn.Sequential(
+            nn.LayerNorm(d_swin),
+            nn.Dropout(dropout),
+            nn.Linear(d_swin, 32),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(32, 2),
+        )
 
         # Domain adversarial discriminator (CT vs MRI)
         self.domain_clf = nn.Sequential(
@@ -255,6 +265,7 @@ class PICMGTNet(nn.Module):
         batch: dict[str, Any],
         *,
         dose_override: torch.Tensor | None = None,
+        z_swin: torch.Tensor | None = None,
         grl_lambda: float = 1.0,
     ) -> dict[str, torch.Tensor]:
         x_rad = batch["x_rad"]
@@ -341,25 +352,31 @@ class PICMGTNet(nn.Module):
         vuln_weights = torch.sigmoid(self.vuln_gate(z_patient))
         dose_response = mono_slopes.unsqueeze(0) * vuln_weights * eqd2_pat.unsqueeze(-1)
 
+        anat_slice = x_morph[:, :2] if x_morph.size(-1) >= 2 else torch.zeros((total_nodes, 2), device=x_rad.device, dtype=h_nodes.dtype)
+        anat_sum = torch.zeros((batch_size, 2), device=x_rad.device, dtype=h_nodes.dtype)
+        anat_sum.index_add_(0, batch_idx, anat_slice * node_mask_col)
+        anat_pat = anat_sum / node_counts.clamp(min=1.0)
+
         x_clin = batch.get("x_clin")
         has_clin = batch.get("has_clin_meta")
         if x_clin is not None and has_clin is not None:
-            clin_delta = self.clin_head(x_clin) * has_clin.unsqueeze(-1)
+            clin_in = torch.cat([x_clin, anat_pat], dim=-1)
+            clin_delta = self.clin_anat_head(clin_in) * has_clin.unsqueeze(-1)
         else:
             clin_delta = torch.zeros((batch_size, 2), device=x_rad.device, dtype=h_nodes.dtype)
 
-        frag_logit = (
-            self.patient_frag_head(z_patient).squeeze(-1)
-            + 0.35 * pooled_node_risk[:, 0]
-            + dose_response[:, 0]
-            + clin_delta[:, 0]
-        )
-        instab_logit = (
-            self.patient_instab_head(z_patient).squeeze(-1)
-            + 0.35 * pooled_node_risk[:, 1]
-            + dose_response[:, 1]
-            + clin_delta[:, 1]
-        )
+        swin_src = z_swin if z_swin is not None else batch.get("z_swin")
+        if swin_src is not None:
+            ct_g_mask = batch["is_ct_graph"].to(dtype=h_nodes.dtype).unsqueeze(-1)
+            swin_delta = self.swin_head(swin_src) * ct_g_mask
+        else:
+            swin_delta = torch.zeros((batch_size, 2), device=x_rad.device, dtype=h_nodes.dtype)
+
+        graph_frag = self.patient_frag_head(z_patient).squeeze(-1) + 0.35 * pooled_node_risk[:, 0]
+        graph_instab = self.patient_instab_head(z_patient).squeeze(-1) + 0.35 * pooled_node_risk[:, 1]
+
+        frag_logit = clin_delta[:, 0] + swin_delta[:, 0] + 0.5 * graph_frag + dose_response[:, 0]
+        instab_logit = clin_delta[:, 1] + swin_delta[:, 1] + 0.5 * graph_instab + dose_response[:, 1]
 
         domain_logits = self.domain_clf(grad_reverse(z_patient, lambd=grl_lambda))
 

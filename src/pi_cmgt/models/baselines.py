@@ -315,6 +315,7 @@ class ResNet3DClassifier(nn.Module):
                 )
             )
         feat_dim = chs[-1] * 2
+        self.feat_dim = feat_dim
         self.head = nn.Sequential(
             nn.Dropout(dropout),
             nn.Linear(feat_dim, 64),
@@ -323,13 +324,16 @@ class ResNet3DClassifier(nn.Module):
             nn.Linear(64, 2),
         )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def extract_features(self, x: torch.Tensor) -> torch.Tensor:
         h = self.stem(x)
         for blk in self.blocks:
             h = blk(h)
         p_avg = F.adaptive_avg_pool3d(h, 1).flatten(1)
         p_max = F.adaptive_max_pool3d(h, 1).flatten(1)
-        return self.head(torch.cat([p_avg, p_max], dim=1))
+        return torch.cat([p_avg, p_max], dim=1)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.head(self.extract_features(x))
 
 
 class SwinEncoder3DClassifier(nn.Module):
@@ -365,6 +369,7 @@ class SwinEncoder3DClassifier(nn.Module):
             logger.warning("Using compact 3D vision backbone fallback (%s)", exc)
             self.proxy_encoder = ResNet3DClassifier(in_channels=2, base_ch=16, dropout=dropout)
 
+        self.feat_dim = int(feat_dim)
         if self.use_monai_swin:
             self.head = nn.Sequential(
                 nn.Dropout(dropout),
@@ -374,17 +379,23 @@ class SwinEncoder3DClassifier(nn.Module):
                 nn.Linear(64, 2),
             )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def extract_features(self, x: torch.Tensor) -> torch.Tensor:
         # x comes as (B, 1, D, H, W) CT -> expand cleanly into 2-ch [CT, zeros]
         if x.size(1) == 1:
             x = torch.cat([x, torch.zeros_like(x)], dim=1)
         if not self.use_monai_swin:
-            return self.proxy_encoder(x)
+            return self.proxy_encoder.extract_features(x)
         hs = self.swin_vit(x, self.normalize_flag)
         top = hs[-1]
         p_avg = F.adaptive_avg_pool3d(top, 1).flatten(1)
         p_max = F.adaptive_max_pool3d(top, 1).flatten(1)
-        return self.head(torch.cat([p_avg, p_max], dim=1))
+        return torch.cat([p_avg, p_max], dim=1)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        feats = self.extract_features(x)
+        if not self.use_monai_swin:
+            return self.proxy_encoder.head(feats)
+        return self.head(feats)
 
 
 def _load_patient_ct_tensor(
@@ -397,6 +408,50 @@ def _load_patient_ct_tensor(
     t = torch.from_numpy(img[None, None, ...])
     resized = F.interpolate(t, size=target_shape, mode="trilinear", align_corners=False)
     return resized[0]  # (1, D, H, W)
+
+
+def get_patient_ct_tensor(
+    data_root: Path,
+    patient_id: str,
+    *,
+    target_shape: tuple[int, int, int] = (96, 96, 96),
+    crop_cache: dict[tuple[str, tuple[int, int, int]], torch.Tensor] | None = None,
+) -> torch.Tensor:
+    """Load and cache resized 3D CT crop (1, D, H, W) for a patient."""
+    cache_k = (str(patient_id), target_shape)
+    if crop_cache is not None and cache_k in crop_cache:
+        return crop_cache[cache_k]
+    crop_dir = Path(data_root) / "preprocessed" / "seg_crop_cache"
+    matches = sorted(crop_dir.glob(f"{patient_id}__*.npz"))
+    if matches and matches[0].exists():
+        ten = _load_patient_ct_tensor(matches[0], target_shape=target_shape)
+    else:
+        ten = torch.zeros((1, *target_shape), dtype=torch.float32)
+    if crop_cache is not None:
+        crop_cache[cache_k] = ten
+    return ten
+
+
+def load_fold_swin_backbone(
+    data_root: Path,
+    fold_id: int,
+    *,
+    device: str | torch.device = "cpu",
+    target_shape: tuple[int, int, int] = (96, 96, 96),
+) -> SwinEncoder3DClassifier:
+    """Load Phase 2 SwinUNETR encoder with early stages frozen and Stage-4 unfrozen."""
+    ckpt = Path(data_root) / "checkpoints" / "segmentation" / f"seg_swinunetr_fold_{fold_id}_best.pt"
+    model = SwinEncoder3DClassifier(swin_ckpt=ckpt, patch_size=target_shape).to(device)
+    if getattr(model, "use_monai_swin", False):
+        for p in model.swin_vit.parameters():
+            p.requires_grad = False
+        if hasattr(model.swin_vit, "layers4"):
+            for p in model.swin_vit.layers4.parameters():
+                p.requires_grad = True
+        elif hasattr(model.swin_vit, "layers") and len(model.swin_vit.layers) > 0:
+            for p in model.swin_vit.layers[-1].parameters():
+                p.requires_grad = True
+    return model
 
 
 def train_3d_vision_baseline_fold(
@@ -423,28 +478,19 @@ def train_3d_vision_baseline_fold(
 
     target_shape = (64, 64, 64) if backbone == "resnet3d" else (96, 96, 96)
 
-    def _find_npz(pid: str) -> Path | None:
-        matches = sorted(crop_dir.glob(f"{pid}__*.npz"))
-        return matches[0] if matches else None
-
     def _load_split(graphs: list[dict[str, Any]]) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         xs: list[torch.Tensor] = []
         yf: list[float] = []
         yi: list[float] = []
         for g in graphs:
-            pid = str(g["patient_id"])
-            cache_k = (pid, target_shape)
-            if crop_cache is not None and cache_k in crop_cache:
-                xs.append(crop_cache[cache_k])
-            else:
-                p = _find_npz(pid)
-                if p is not None and p.exists():
-                    ten = _load_patient_ct_tensor(p, target_shape=target_shape)
-                else:
-                    ten = torch.zeros((1, *target_shape), dtype=torch.float32)
-                if crop_cache is not None:
-                    crop_cache[cache_k] = ten
-                xs.append(ten)
+            xs.append(
+                get_patient_ct_tensor(
+                    data_root,
+                    str(g["patient_id"]),
+                    target_shape=target_shape,
+                    crop_cache=crop_cache,
+                )
+            )
             yf.append(float(g["y_frag"]))
             yi.append(float(g["y_instab"]))
         if not xs:
@@ -466,18 +512,9 @@ def train_3d_vision_baseline_fold(
     if backbone == "resnet3d":
         model: nn.Module = ResNet3DClassifier(in_channels=1).to(device)
     else:
-        ckpt = Path(data_root) / "checkpoints" / "segmentation" / f"seg_swinunetr_fold_{fold_id}_best.pt"
-        model = SwinEncoder3DClassifier(swin_ckpt=ckpt, patch_size=target_shape).to(device)
-        # Keep early Swin stages frozen for stable small-N transfer learning
-        if getattr(model, "use_monai_swin", False):
-            for p in model.swin_vit.parameters():
-                p.requires_grad = False
-            if hasattr(model.swin_vit, "layers4"):
-                for p in model.swin_vit.layers4.parameters():
-                    p.requires_grad = True
-            elif hasattr(model.swin_vit, "layers") and len(model.swin_vit.layers) > 0:
-                for p in model.swin_vit.layers[-1].parameters():
-                    p.requires_grad = True
+        model = load_fold_swin_backbone(
+            data_root, fold_id, device=device, target_shape=target_shape
+        )
 
     opt = torch.optim.AdamW(
         [p for p in model.parameters() if p.requires_grad], lr=lr, weight_decay=1e-3

@@ -35,8 +35,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--pi-epochs",
         type=int,
-        default=60,
-        help="Training epochs per fold for Proposed Full PI-CMGT (default: 60).",
+        default=20,
+        help="Training epochs per fold for Proposed Full PI-CMGT (default: 20).",
     )
     parser.add_argument(
         "--vision-epochs",
@@ -55,6 +55,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=5,
         help="Repeats for full-cohort Repeated Stratified CV (0 disables; default: 5).",
+    )
+    parser.add_argument(
+        "--repeated-pi-epochs",
+        type=int,
+        default=16,
+        help="Training epochs per Repeated CV fold for Proposed Full PI-CMGT (default: 16).",
     )
     parser.add_argument(
         "--repeated-vision-epochs",
@@ -96,6 +102,7 @@ def main(argv: list[str] | None = None) -> int:
         vision_epochs=args.vision_epochs,
         repeated_cv_splits=args.repeated_splits,
         repeated_cv_repeats=args.repeated_repeats,
+        repeated_cv_pi_epochs=args.repeated_pi_epochs,
         repeated_cv_vision_epochs=args.repeated_vision_epochs,
         skip_3d_baselines=args.skip_3d_baselines,
         allow_cpu=args.allow_cpu,
