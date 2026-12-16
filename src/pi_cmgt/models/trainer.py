@@ -12,6 +12,9 @@ import pandas as pd
 import torch
 import torch.nn.functional as F
 
+from sklearn.model_selection import RepeatedStratifiedKFold
+from sklearn.preprocessing import StandardScaler
+
 from pi_cmgt.evaluation.metrics_and_tests import (
     compute_classification_metrics,
     delong_roc_test,
@@ -60,12 +63,12 @@ def train_pi_cmgt_fold(
     holdout_graphs: list[dict[str, Any]],
     *,
     feature_dims: dict[str, int],
-    ckpt_path: Path,
+    ckpt_path: Path | None = None,
     device: str | torch.device = "cpu",
     epochs: int = 60,
     lr: float = 5e-4,
     lambda_instab: float = 1.0,
-    lambda_da: float = 0.15,
+    lambda_da: float = 0.04,
     lambda_phys: float = 0.25,
     seed: int = 42,
 ) -> dict[str, Any]:
@@ -82,6 +85,7 @@ def train_pi_cmgt_fold(
         d_rad=int(feature_dims["rad"]),
         d_dose=int(feature_dims["dose"]),
         d_morph=int(feature_dims["morph"]),
+        d_clin=int(feature_dims.get("clin", 3)),
         d_model=32,
         n_heads=2,
         n_gat_layers=2,
@@ -92,7 +96,7 @@ def train_pi_cmgt_fold(
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs))
 
     va_batch = collate_spine_graphs(va_lbl, device=device)
-    ho_batch = collate_spine_graphs(ho_lbl, device=device)
+    ho_batch = collate_spine_graphs(ho_lbl, device=device) if ho_lbl else None
     y_vf_np = np.array([int(round(float(g["y_frag"]))) for g in va_lbl], dtype=np.int32)
     y_vi_np = np.array([int(round(float(g["y_instab"]))) for g in va_lbl], dtype=np.int32)
 
@@ -208,28 +212,34 @@ def train_pi_cmgt_fold(
                 }
             )
 
-    ckpt_path.parent.mkdir(parents=True, exist_ok=True)
-    torch.save(
-        {
-            "state_dict": best_state,
-            "feature_dims": feature_dims,
-            "d_model": 32,
-            "n_heads": 2,
-            "n_gat_layers": 2,
-            "dropout": 0.40,
-        },
-        ckpt_path,
-    )
+    if ckpt_path is not None:
+        ckpt_path.parent.mkdir(parents=True, exist_ok=True)
+        torch.save(
+            {
+                "state_dict": best_state,
+                "feature_dims": feature_dims,
+                "d_clin": int(feature_dims.get("clin", 3)),
+                "d_model": 32,
+                "n_heads": 2,
+                "n_gat_layers": 2,
+                "dropout": 0.40,
+            },
+            ckpt_path,
+        )
 
     model.load_state_dict({k: v.to(device) for k, v in best_state.items()})
     model.eval()
     with torch.no_grad():
         vo = model.forward_batch(va_batch, grl_lambda=0.0)
-        ho = model.forward_batch(ho_batch, grl_lambda=0.0)
         vf = torch.sigmoid(vo["frag_logit"]).cpu().numpy()
         vi = torch.sigmoid(vo["instab_logit"]).cpu().numpy()
-        hf = torch.sigmoid(ho["frag_logit"]).cpu().numpy()
-        hi = torch.sigmoid(ho["instab_logit"]).cpu().numpy()
+        if ho_batch is not None:
+            ho = model.forward_batch(ho_batch, grl_lambda=0.0)
+            hf = torch.sigmoid(ho["frag_logit"]).cpu().numpy()
+            hi = torch.sigmoid(ho["instab_logit"]).cpu().numpy()
+        else:
+            hf = np.empty(0, dtype=np.float32)
+            hi = np.empty(0, dtype=np.float32)
 
     return {
         "val_frag": vf,
@@ -270,6 +280,7 @@ def _export_xai_attention_and_counterfactuals(
             d_rad=int(fdims["rad"]),
             d_dose=int(fdims["dose"]),
             d_morph=int(fdims["morph"]),
+            d_clin=int(ckpt_payload.get("d_clin", 3)),
             d_model=int(ckpt_payload.get("d_model", 32)),
             n_heads=int(ckpt_payload.get("n_heads", 2)),
             n_gat_layers=int(ckpt_payload.get("n_gat_layers", 2)),
@@ -489,12 +500,363 @@ def _export_xai_attention_and_counterfactuals(
     }
 
 
+def _restandardize_ct_fold_graphs(
+    tr_ct: list[dict[str, Any]],
+    va_ct: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Refit feature scalers strictly on training-fold CT graphs to guarantee zero leakage."""
+    rad_tr = np.vstack([g["x_rad"].cpu().numpy() for g in tr_ct]).astype(np.float64)
+    dose_tr = np.vstack([g["x_dose"].cpu().numpy() for g in tr_ct]).astype(np.float64)
+    rad_sc = StandardScaler().fit(rad_tr)
+    dose_sc = StandardScaler().fit(dose_tr)
+
+    has_clin = all(bool(g.get("has_clin_meta", False)) and "x_clin" in g for g in tr_ct)
+    clin_sc: StandardScaler | None = None
+    if has_clin:
+        clin_tr = np.vstack([g["x_clin"].cpu().numpy().reshape(1, -1) for g in tr_ct]).astype(np.float64)
+        clin_sc = StandardScaler().fit(clin_tr)
+
+    def _clone_scaled(graphs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for g in graphs:
+            ng = dict(g)
+            xr = np.clip(
+                rad_sc.transform(g["x_rad"].cpu().numpy().astype(np.float64)), -8.0, 8.0
+            ).astype(np.float32)
+            xd = np.clip(
+                dose_sc.transform(g["x_dose"].cpu().numpy().astype(np.float64)), -8.0, 8.0
+            ).astype(np.float32)
+            xm = g["x_morph"].cpu().numpy().copy().astype(np.float32)
+            if xr.shape[0] > 1 and xm.shape[1] >= 5:
+                med = np.median(xr, axis=0, keepdims=True)
+                xm[:, 4] = np.clip(
+                    np.sqrt(np.mean(np.square(xr - med), axis=1)), 0.0, 5.0
+                ).astype(np.float32)
+            elif xm.shape[1] >= 5:
+                xm[:, 4] = 0.0
+
+            ng["x_rad"] = torch.from_numpy(xr)
+            ng["x_dose"] = torch.from_numpy(xd)
+            ng["x_morph"] = torch.from_numpy(xm)
+            ng["x"] = torch.cat([ng["x_rad"], ng["x_dose"], ng["x_morph"]], dim=1)
+            scen_new: dict[str, torch.Tensor] = {}
+            for k, v in g.get("dose_scenarios", {}).items():
+                vs = np.clip(dose_sc.transform(v.cpu().numpy().astype(np.float64)), -8.0, 8.0).astype(
+                    np.float32
+                )
+                scen_new[k] = torch.from_numpy(vs)
+            ng["dose_scenarios"] = scen_new
+            if clin_sc is not None and bool(g.get("has_clin_meta", False)) and "x_clin" in g:
+                xc = np.clip(
+                    clin_sc.transform(g["x_clin"].cpu().numpy().reshape(1, -1).astype(np.float64))[0],
+                    -5.0,
+                    5.0,
+                ).astype(np.float32)
+                ng["x_clin"] = torch.from_numpy(xc)
+            out.append(ng)
+        return out
+
+    return _clone_scaled(tr_ct), _clone_scaled(va_ct)
+
+
+def _bootstrap_macro_auroc_ci(
+    yt_f: np.ndarray,
+    yp_f: np.ndarray,
+    yt_i: np.ndarray,
+    yp_i: np.ndarray,
+    *,
+    n_boot: int = 1000,
+    seed: int = 42,
+) -> tuple[float, float]:
+    """Compute 95% stratified-pair bootstrap confidence interval for Macro AUROC."""
+    from sklearn.metrics import roc_auc_score
+
+    rng = np.random.default_rng(seed)
+    n = len(yt_f)
+    if n < 4:
+        return float("nan"), float("nan")
+    vals: list[float] = []
+    for _ in range(n_boot):
+        idx = rng.integers(0, n, size=n)
+        if len(np.unique(yt_f[idx])) < 2 or len(np.unique(yt_i[idx])) < 2:
+            continue
+        af = float(roc_auc_score(yt_f[idx], yp_f[idx]))
+        ai = float(roc_auc_score(yt_i[idx], yp_i[idx]))
+        vals.append(0.5 * (af + ai))
+    if not vals:
+        return float("nan"), float("nan")
+    return round(float(np.percentile(vals, 2.5)), 4), round(float(np.percentile(vals, 97.5)), 4)
+
+
+def _run_all_7_models_for_fold(
+    data_root: Path,
+    tr_g: list[dict[str, Any]],
+    va_g: list[dict[str, Any]],
+    ho_g: list[dict[str, Any]],
+    *,
+    fdims: dict[str, int],
+    fold_seed: int,
+    vision_fold_id: int,
+    pi_ckpt: Path | None,
+    device: str,
+    pi_epochs: int,
+    vision_epochs: int,
+    skip_3d_baselines: bool,
+    crop_cache: dict[tuple[str, tuple[int, int, int]], torch.Tensor] | None,
+) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
+    """Train and evaluate all 7 SOTA/ablation models on one (train, val, optional holdout) split."""
+    va_lbl = [g for g in va_g if g["has_clinical_label"]]
+    ho_lbl = [g for g in ho_g if g["has_clinical_label"]]
+
+    model_outputs: dict[str, dict[str, Any]] = {}
+    model_outputs["Clinical Baseline (LogReg)"] = run_tabular_baseline_fold(
+        tr_g, va_g, ho_g, mode="clinical", kind="logreg", seed=fold_seed
+    )
+    model_outputs["Tabular ML (Radiomics Only)"] = run_tabular_baseline_fold(
+        tr_g, va_g, ho_g, mode="rad", kind="gbdt", seed=fold_seed
+    )
+    model_outputs["Ablation: Radiomics + EQD2 (No Graph)"] = run_tabular_baseline_fold(
+        tr_g, va_g, ho_g, mode="rad_dose", kind="gbdt", seed=fold_seed + 100
+    )
+    model_outputs["Standard GNN (GCN)"] = train_standard_gcn_fold(
+        tr_g, va_g, ho_g, device=device, epochs=80, seed=fold_seed
+    )
+
+    if not skip_3d_baselines:
+        model_outputs["SOTA 3D CNN (ResNet-3D)"] = train_3d_vision_baseline_fold(
+            data_root,
+            tr_g,
+            va_g,
+            ho_g,
+            backbone="resnet3d",
+            fold_id=vision_fold_id,
+            device=device,
+            epochs=vision_epochs,
+            seed=fold_seed,
+            crop_cache=crop_cache,
+        )
+        model_outputs["SOTA 3D Vision (Swin-Encoder)"] = train_3d_vision_baseline_fold(
+            data_root,
+            tr_g,
+            va_g,
+            ho_g,
+            backbone="swin_encoder",
+            fold_id=vision_fold_id,
+            device=device,
+            epochs=vision_epochs,
+            seed=fold_seed,
+            crop_cache=crop_cache,
+        )
+    else:
+        zero_res = {
+            "val_frag": np.full(len(va_lbl), 0.5),
+            "val_instab": np.full(len(va_lbl), 0.5),
+            "ho_frag": np.full(len(ho_lbl), 0.5),
+            "ho_instab": np.full(len(ho_lbl), 0.5),
+        }
+        model_outputs["SOTA 3D CNN (ResNet-3D)"] = zero_res
+        model_outputs["SOTA 3D Vision (Swin-Encoder)"] = zero_res
+
+    pi_res = train_pi_cmgt_fold(
+        tr_g,
+        va_g,
+        ho_g,
+        feature_dims=fdims,
+        ckpt_path=pi_ckpt,
+        device=device,
+        epochs=pi_epochs,
+        seed=fold_seed,
+    )
+    model_outputs["Proposed Full PI-CMGT"] = pi_res
+    return model_outputs, list(pi_res.get("history", []))
+
+
+def run_repeated_cv_benchmark(
+    data_root: Path,
+    base_bundle: dict[str, Any],
+    *,
+    n_splits: int = 5,
+    n_repeats: int = 5,
+    pi_epochs: int = 60,
+    vision_epochs: int = 12,
+    skip_3d_baselines: bool = False,
+    device: str = "cpu",
+    crop_cache: dict[tuple[str, tuple[int, int, int]], torch.Tensor] | None = None,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Run leak-free Repeated Stratified K-Fold CV across all N=55 labeled CT patients."""
+    out_dir = Path(data_root) / "outputs" / "phase4"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    rcv_csv = out_dir / "table4_repeated_cv.csv"
+    rcv_md = out_dir / "table4_repeated_cv.md"
+
+    all_raw = base_bundle["train"] + base_bundle["val"] + base_bundle["holdout"]
+    ct_by_pid: dict[str, dict[str, Any]] = {}
+    mr_by_pid: dict[str, dict[str, Any]] = {}
+    for g in all_raw:
+        pid = str(g["patient_id"])
+        if g["has_clinical_label"]:
+            ct_by_pid.setdefault(pid, g)
+        else:
+            mr_by_pid.setdefault(pid, g)
+
+    ct_graphs = [ct_by_pid[p] for p in sorted(ct_by_pid.keys())]
+    mr_graphs = [mr_by_pid[p] for p in sorted(mr_by_pid.keys())]
+    fdims = base_bundle["feature_dims"]
+
+    if len(ct_graphs) < n_splits:
+        return {"status": "skipped_insufficient_patients", "n_patients": len(ct_graphs)}
+
+    yf_all = np.array([int(round(float(g["y_frag"]))) for g in ct_graphs], dtype=np.int32)
+    yi_all = np.array([int(round(float(g["y_instab"]))) for g in ct_graphs], dtype=np.int32)
+    strata = 2 * yf_all + yi_all
+    _, strata_counts = np.unique(strata, return_counts=True)
+    strat_vec = strata if int(strata_counts.min()) >= n_splits else yf_all
+
+    rskf = RepeatedStratifiedKFold(n_splits=n_splits, n_repeats=n_repeats, random_state=seed)
+    splits_list = list(rskf.split(np.zeros(len(ct_graphs)), strat_vec))
+
+    # Store predictions[model][repeat][patient_idx] = (pf, pi)
+    preds_map: dict[str, np.ndarray] = {
+        m: np.full((n_repeats, len(ct_graphs), 2), 0.5, dtype=np.float64) for m in MODEL_ORDER
+    }
+
+    for split_idx, (tr_idx, va_idx) in enumerate(splits_list):
+        rep_id = split_idx // n_splits
+        fold_id = split_idx % n_splits
+        tr_ct_raw = [ct_graphs[int(i)] for i in tr_idx]
+        va_ct_raw = [ct_graphs[int(i)] for i in va_idx]
+        tr_ct, va_ct = _restandardize_ct_fold_graphs(tr_ct_raw, va_ct_raw)
+        tr_g = tr_ct + mr_graphs
+        va_g = va_ct
+
+        model_outputs, _ = _run_all_7_models_for_fold(
+            data_root,
+            tr_g,
+            va_g,
+            [],
+            fdims=fdims,
+            fold_seed=1000 + rep_id * 100 + fold_id,
+            vision_fold_id=0,
+            pi_ckpt=None,
+            device=device,
+            pi_epochs=pi_epochs,
+            vision_epochs=vision_epochs,
+            skip_3d_baselines=skip_3d_baselines,
+            crop_cache=crop_cache,
+        )
+        for mname, res in model_outputs.items():
+            for pos_idx, g_idx in enumerate(va_idx):
+                preds_map[mname][rep_id, int(g_idx), 0] = float(res["val_frag"][pos_idx])
+                preds_map[mname][rep_id, int(g_idx), 1] = float(res["val_instab"][pos_idx])
+
+    prop_name = "Proposed Full PI-CMGT"
+    prop_ens_f = preds_map[prop_name][:, :, 0].mean(axis=0)
+    prop_ens_i = preds_map[prop_name][:, :, 1].mean(axis=0)
+
+    rcv_rows: list[dict[str, Any]] = []
+    for mname in MODEL_ORDER:
+        rep_f_aucs, rep_i_aucs, rep_m_aucs = [], [], []
+        rep_auprcs, rep_f1s, rep_briers, rep_eces = [], [], [], []
+        for rep_id in range(n_repeats):
+            pf_r = preds_map[mname][rep_id, :, 0]
+            pi_r = preds_map[mname][rep_id, :, 1]
+            mf = compute_classification_metrics(yf_all, pf_r)
+            mi = compute_classification_metrics(yi_all, pi_r)
+            rep_f_aucs.append(mf["auroc"])
+            rep_i_aucs.append(mi["auroc"])
+            rep_m_aucs.append(float(np.nanmean([mf["auroc"], mi["auroc"]])))
+            rep_auprcs.append(float(np.nanmean([mf["auprc"], mi["auprc"]])))
+            rep_f1s.append(float(np.nanmean([mf["f1"], mi["f1"]])))
+            rep_briers.append(float(np.nanmean([mf["brier"], mi["brier"]])))
+            rep_eces.append(float(np.nanmean([mf["ece"], mi["ece"]])))
+
+        ens_f = preds_map[mname][:, :, 0].mean(axis=0)
+        ens_i = preds_map[mname][:, :, 1].mean(axis=0)
+        emf = compute_classification_metrics(yf_all, ens_f)
+        emi = compute_classification_metrics(yi_all, ens_i)
+        ci_lo, ci_hi = _bootstrap_macro_auroc_ci(yf_all, ens_f, yi_all, ens_i, seed=seed)
+
+        if mname == prop_name:
+            dl_f_p, dl_i_p, mc_f_p, mc_i_p = 1.0, 1.0, 1.0, 1.0
+        else:
+            dl_f_p = delong_roc_test(yf_all, prop_ens_f, ens_f)["p_value"]
+            dl_i_p = delong_roc_test(yi_all, prop_ens_i, ens_i)["p_value"]
+            mc_f_p = mcnemar_paired_test(yf_all, prop_ens_f, ens_f)["p_value"]
+            mc_i_p = mcnemar_paired_test(yi_all, prop_ens_i, ens_i)["p_value"]
+
+        rcv_rows.append(
+            {
+                "n_patients": int(len(ct_graphs)),
+                "n_splits": int(n_splits),
+                "n_repeats": int(n_repeats),
+                "model": mname,
+                "frag_auroc_mean": round(float(np.nanmean(rep_f_aucs)), 4),
+                "frag_auroc_std": round(float(np.nanstd(rep_f_aucs)), 4),
+                "instab_auroc_mean": round(float(np.nanmean(rep_i_aucs)), 4),
+                "instab_auroc_std": round(float(np.nanstd(rep_i_aucs)), 4),
+                "macro_auroc_mean": round(float(np.nanmean(rep_m_aucs)), 4),
+                "macro_auroc_std": round(float(np.nanstd(rep_m_aucs)), 4),
+                "ens_frag_auroc": emf["auroc"],
+                "ens_instab_auroc": emi["auroc"],
+                "ens_macro_auroc": round(float(np.nanmean([emf["auroc"], emi["auroc"]])), 4),
+                "ens_macro_ci_low": ci_lo,
+                "ens_macro_ci_high": ci_hi,
+                "macro_auprc_mean": round(float(np.nanmean(rep_auprcs)), 4),
+                "macro_f1_mean": round(float(np.nanmean(rep_f1s)), 4),
+                "macro_brier_mean": round(float(np.nanmean(rep_briers)), 4),
+                "macro_ece_mean": round(float(np.nanmean(rep_eces)), 4),
+                "frag_delong_p": dl_f_p,
+                "instab_delong_p": dl_i_p,
+                "frag_mcnemar_p": mc_f_p,
+                "instab_mcnemar_p": mc_i_p,
+            }
+        )
+
+    rcv_df = pd.DataFrame(rcv_rows)
+    rcv_df.to_csv(rcv_csv, index=False)
+
+    md_lines = [
+        f"# Table 4B: Repeated {n_repeats}x{n_splits} Stratified CV across Full Cohort (N={len(ct_graphs)})",
+        "",
+        "| Model | Frag AUROC (Mean ± SD) | Instab AUROC (Mean ± SD) | Macro AUROC (Mean ± SD) | Ens Macro (95% CI) | Macro AUPRC | Macro F1 | Brier | ECE | DeLong p (F/I) |",
+        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+    ]
+    for _, r in rcv_df.iterrows():
+        p_str = (
+            "—"
+            if r["model"] == prop_name
+            else f"{r['frag_delong_p']:.4f} / {r['instab_delong_p']:.4f}"
+        )
+        md_lines.append(
+            f"| {r['model']} | {r['frag_auroc_mean']:.4f} ± {r['frag_auroc_std']:.4f} | "
+            f"{r['instab_auroc_mean']:.4f} ± {r['instab_auroc_std']:.4f} | "
+            f"{r['macro_auroc_mean']:.4f} ± {r['macro_auroc_std']:.4f} | "
+            f"{r['ens_macro_auroc']:.4f} ({r['ens_macro_ci_low']:.3f}–{r['ens_macro_ci_high']:.3f}) | "
+            f"{r['macro_auprc_mean']:.4f} | {r['macro_f1_mean']:.4f} | "
+            f"{r['macro_brier_mean']:.4f} | {r['macro_ece_mean']:.4f} | {p_str} |"
+        )
+    rcv_md.write_text("\n".join(md_lines) + "\n", encoding="utf-8")
+
+    return {
+        "repeated_cv_csv": str(rcv_csv),
+        "repeated_cv_md": str(rcv_md),
+        "n_patients": int(len(ct_graphs)),
+        "n_splits": int(n_splits),
+        "n_repeats": int(n_repeats),
+        "rows": rcv_rows,
+    }
+
+
 def run_phase4_benchmark_and_training(
     data_root: Path,
     *,
     folds: list[int] | None = None,
     pi_epochs: int = 60,
     vision_epochs: int = 25,
+    repeated_cv_splits: int = 5,
+    repeated_cv_repeats: int = 5,
+    repeated_cv_vision_epochs: int = 12,
     skip_3d_baselines: bool = False,
     allow_cpu: bool = False,
     overwrite: bool = False,
@@ -538,6 +900,8 @@ def run_phase4_benchmark_and_training(
     ho_truth: dict[str, tuple[int, int]] = {}
     history_all: list[dict[str, Any]] = []
 
+    crop_cache: dict[tuple[str, tuple[int, int, int]], torch.Tensor] = {}
+
     for fold_id, bundle in sorted(fold_bundles.items()):
         tr_g = bundle["train"]
         va_g = bundle["val"]
@@ -554,67 +918,23 @@ def run_phase4_benchmark_and_training(
 
         logger.info("=== Phase 4 Fold %d (%d val labeled, %d ho labeled) ===", fold_id, len(va_lbl), len(ho_lbl))
 
-        model_outputs: dict[str, dict[str, Any]] = {}
-        model_outputs["Clinical Baseline (LogReg)"] = run_tabular_baseline_fold(
-            tr_g, va_g, ho_g, mode="morph", kind="logreg", seed=42 + fold_id
-        )
-        model_outputs["Tabular ML (Radiomics Only)"] = run_tabular_baseline_fold(
-            tr_g, va_g, ho_g, mode="rad", kind="gbdt", seed=42 + fold_id
-        )
-        model_outputs["Ablation: Radiomics + EQD2 (No Graph)"] = run_tabular_baseline_fold(
-            tr_g, va_g, ho_g, mode="rad_dose", kind="gbdt", seed=142 + fold_id
-        )
-        model_outputs["Standard GNN (GCN)"] = train_standard_gcn_fold(
-            tr_g, va_g, ho_g, device=device, epochs=80, seed=42 + fold_id
-        )
-
-        if not skip_3d_baselines:
-            model_outputs["SOTA 3D CNN (ResNet-3D)"] = train_3d_vision_baseline_fold(
-                data_root,
-                tr_g,
-                va_g,
-                ho_g,
-                backbone="resnet3d",
-                fold_id=fold_id,
-                device=device,
-                epochs=vision_epochs,
-                seed=42 + fold_id,
-            )
-            model_outputs["SOTA 3D Vision (Swin-Encoder)"] = train_3d_vision_baseline_fold(
-                data_root,
-                tr_g,
-                va_g,
-                ho_g,
-                backbone="swin_encoder",
-                fold_id=fold_id,
-                device=device,
-                epochs=vision_epochs,
-                seed=42 + fold_id,
-            )
-        else:
-            # Optional fast ablation debug mode skips 3D voxel baselines
-            zero_res = {
-                "val_frag": np.full(len(va_lbl), 0.5),
-                "val_instab": np.full(len(va_lbl), 0.5),
-                "ho_frag": np.full(len(ho_lbl), 0.5),
-                "ho_instab": np.full(len(ho_lbl), 0.5),
-            }
-            model_outputs["SOTA 3D CNN (ResNet-3D)"] = zero_res
-            model_outputs["SOTA 3D Vision (Swin-Encoder)"] = zero_res
-
         pi_ckpt = ckpt_dir / f"pi_cmgt_fold_{fold_id}_best.pt"
-        pi_res = train_pi_cmgt_fold(
+        model_outputs, pi_hist = _run_all_7_models_for_fold(
+            data_root,
             tr_g,
             va_g,
             ho_g,
-            feature_dims=fdims,
-            ckpt_path=pi_ckpt,
+            fdims=fdims,
+            fold_seed=42 + fold_id,
+            vision_fold_id=fold_id,
+            pi_ckpt=pi_ckpt,
             device=device,
-            epochs=pi_epochs,
-            seed=42 + fold_id,
+            pi_epochs=pi_epochs,
+            vision_epochs=vision_epochs,
+            skip_3d_baselines=skip_3d_baselines,
+            crop_cache=crop_cache,
         )
-        model_outputs["Proposed Full PI-CMGT"] = pi_res
-        for h in pi_res.get("history", []):
+        for h in pi_hist:
             history_all.append({"fold": fold_id, **h})
 
         for mname, res in model_outputs.items():
@@ -788,6 +1108,26 @@ def run_phase4_benchmark_and_training(
         data_root, fold_bundles, ckpt_dir, device=device
     )
 
+    repeated_cv_summary: dict[str, Any] = {}
+    if repeated_cv_repeats > 0 and repeated_cv_splits >= 2:
+        first_bundle = fold_bundles[sorted(fold_bundles.keys())[0]]
+        logger.info(
+            "=== Phase 4 Repeated %dx%d Stratified CV on Full Labeled Cohort ===",
+            repeated_cv_repeats,
+            repeated_cv_splits,
+        )
+        repeated_cv_summary = run_repeated_cv_benchmark(
+            data_root,
+            first_bundle,
+            n_splits=repeated_cv_splits,
+            n_repeats=repeated_cv_repeats,
+            pi_epochs=pi_epochs,
+            vision_epochs=repeated_cv_vision_epochs,
+            skip_3d_baselines=skip_3d_baselines,
+            device=device,
+            crop_cache=crop_cache,
+        )
+
     summary = {
         "device": device,
         "folds_evaluated": sorted(fold_bundles.keys()),
@@ -798,6 +1138,7 @@ def run_phase4_benchmark_and_training(
         "xai_node_csv": cf_xai["xai_node_csv"],
         "xai_edge_csv": cf_xai["xai_edge_csv"],
         "table4_rows": table4_rows,
+        "repeated_cv": repeated_cv_summary,
     }
     summary_json.write_text(json.dumps(summary, indent=2), encoding="utf-8")
     return summary

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from pathlib import Path
 from typing import Any
 
@@ -36,12 +37,80 @@ DOSE_FEATURE_SUFFIXES: tuple[str, ...] = (
 )
 
 MORPH_FEATURE_NAMES: tuple[str, ...] = (
-    "z_rel",
-    "is_sacrum",
+    "anat_level_norm",
+    "is_junctional",
     "d_canal_norm",
     "is_ct",
     "intra_spine_anomaly",
 )
+
+_SPINE_LEVEL_MAP: dict[str, int] = {
+    **{f"C{i}": i - 1 for i in range(1, 8)},
+    **{f"T{i}": 6 + i for i in range(1, 13)},
+    **{f"L{i}": 18 + i for i in range(1, 6)},
+    "S1": 24,
+}
+_JUNCTIONAL_LEVELS: frozenset[str] = frozenset({"C7", "T1", "T11", "T12", "L1", "L5", "S1"})
+
+
+def _parse_anatomical_level(node_name: str, fallback_rel: float) -> tuple[float, float]:
+    """Return canonical (level_norm in [0,1], is_junctional in {0,1}) immune to CT FOV."""
+    upper = str(node_name).upper()
+    if "SACR" in upper:
+        return 1.0, 1.0
+    m = re.search(r"\b(C[1-7]|T(?:1[0-2]|[1-9])|L[1-5]|S1)\b", upper)
+    if m is not None:
+        lvl = m.group(1)
+        idx = _SPINE_LEVEL_MAP[lvl]
+        return float(idx) / 24.0, (1.0 if lvl in _JUNCTIONAL_LEVELS else 0.0)
+    return float(np.clip(fallback_rel, 0.0, 1.0)), 0.0
+
+
+def _load_clinical_demographics(data_root: Path) -> dict[str, tuple[float, float, float]]:
+    """Load raw patient Age, is_female, BMI from Spine-Mets-CT-SEG spreadsheet (unscaled)."""
+    raw_dir = Path(data_root) / "raw" / "spine_mets_ct_seg"
+    if not raw_dir.exists():
+        return {}
+    xl_files = sorted(raw_dir.rglob("*.xlsx"))
+    if not xl_files:
+        return {}
+    try:
+        xl = pd.ExcelFile(xl_files[0])
+        sheet = "Spine-Mets-CT-SEG" if "Spine-Mets-CT-SEG" in xl.sheet_names else xl.sheet_names[0]
+        df = xl.parse(sheet)
+    except Exception:
+        return {}
+
+    cols_l = {str(c).strip().lower(): c for c in df.columns}
+    pid_col = next((cols_l[k] for k in ("case", "patient_id", "case_id") if k in cols_l), None)
+    if pid_col is None:
+        return {}
+
+    age_col = next((c for k, c in cols_l.items() if "age" in k), None)
+    sex_col = next((c for k, c in cols_l.items() if k == "sex" or "gender" in k), None)
+    bmi_col = next((c for k, c in cols_l.items() if "bmi" in k), None)
+
+    out: dict[str, tuple[float, float, float]] = {}
+    for _, row in df.iterrows():
+        raw_id = row.get(pid_col)
+        if pd.isna(raw_id):
+            continue
+        pid_str = str(raw_id).strip()
+        if pid_str.endswith(".0"):
+            pid_str = pid_str[:-2]
+        pid = pid_str if pid_str.startswith("SPINE_METS_CT_SEG_") else f"SPINE_METS_CT_SEG_{pid_str}"
+
+        age = float(pd.to_numeric(row.get(age_col), errors="coerce")) if age_col else float("nan")
+        bmi = float(pd.to_numeric(row.get(bmi_col), errors="coerce")) if bmi_col else float("nan")
+        is_fem = float("nan")
+        if sex_col is not None and pd.notna(row.get(sex_col)):
+            sx = str(row.get(sex_col)).strip().upper()
+            if sx.startswith("F"):
+                is_fem = 1.0
+            elif sx.startswith("M"):
+                is_fem = 0.0
+        out[pid] = (age, is_fem, bmi)
+    return out
 
 
 def compute_mechanical_edge_weight(
@@ -67,6 +136,8 @@ def build_patient_spine_graph(
     rad_cols: list[str],
     dose_scalers: StandardScaler | dict[str, StandardScaler],
     rad_scalers: dict[str, StandardScaler] | None = None,
+    clin_vec: np.ndarray | None = None,
+    has_clin_meta: bool = False,
     baseline_fx: int = 25,
     fractions: tuple[int, ...] = (15, 20, 25, 30),
     max_hop: int = 2,
@@ -126,7 +197,7 @@ def build_patient_spine_graph(
 
     x_dose_base = dose_scenarios[str(int(baseline_fx))]
 
-    # Morphological & FOV coordinates (Feature-Target Isolation: no clinical labels & no FOV-length shortcut)
+    # Morphological & anatomical level encoding (Feature-Target Isolation: immune to partial CT FOV)
     z_coords = (
         np.nan_to_num(df["centroid_z_mm"].to_numpy(dtype=np.float32), nan=0.0)
         if "centroid_z_mm" in df.columns
@@ -138,7 +209,14 @@ def build_patient_spine_graph(
     else:
         z_rel = np.linspace(0.0, 1.0, n_nodes, dtype=np.float32)
 
-    is_sacrum = (df["node_name"].astype(str) == "Sacrum").to_numpy(dtype=np.float32)
+    node_names_list = df["node_name"].astype(str).tolist()
+    anat_levels = np.empty(n_nodes, dtype=np.float32)
+    is_junc = np.empty(n_nodes, dtype=np.float32)
+    for idx_n, nname in enumerate(node_names_list):
+        lv, jc = _parse_anatomical_level(nname, float(z_rel[idx_n]))
+        anat_levels[idx_n] = lv
+        is_junc[idx_n] = jc
+
     d_canal_raw = (
         np.nan_to_num(df["d_canal_min_mm"].to_numpy(dtype=np.float32), nan=20.0)
         if "d_canal_min_mm" in df.columns
@@ -156,7 +234,7 @@ def build_patient_spine_graph(
         intra_anom = np.zeros(n_nodes, dtype=np.float32)
 
     x_morph_np = np.column_stack(
-        [z_rel, is_sacrum, d_canal_norm, is_ct_vec, intra_anom]
+        [anat_levels, is_junc, d_canal_norm, is_ct_vec, intra_anom]
     ).astype(np.float32)
 
     x_rad = torch.from_numpy(x_rad_np)
@@ -195,18 +273,26 @@ def build_patient_spine_graph(
     y_frag = float(y_frag_raw) if has_label else -1.0
     y_instab = float(y_instab_raw) if has_label else -1.0
 
+    x_clin_t = (
+        torch.from_numpy(np.asarray(clin_vec, dtype=np.float32))
+        if clin_vec is not None
+        else torch.zeros(3, dtype=torch.float32)
+    )
+
     return {
         "patient_id": pid,
         "dataset": ds,
         "domain_id": domain_id,
         "is_ct": int(is_ct),
         "has_clinical_label": has_label,
+        "has_clin_meta": bool(has_clin_meta),
         "y_frag": torch.tensor(y_frag, dtype=torch.float32),
         "y_instab": torch.tensor(y_instab, dtype=torch.float32),
         "x": x_full,
         "x_rad": x_rad,
         "x_dose": x_dose_base,
         "x_morph": x_morph,
+        "x_clin": x_clin_t,
         "dose_scenarios": dose_scenarios,
         "eqd2_mean_by_fx": torch.from_numpy(np.stack(eqd2_raw_list, axis=0)),  # (F, N)
         "edge_index": edge_index,
@@ -272,6 +358,7 @@ def build_fold_spine_graphs(
         return json.loads(summary_json.read_text(encoding="utf-8"))
 
     dos_df = pd.read_csv(dos_csv).drop_duplicates(subset=["patient_id", "node_name"], keep="first")
+    clin_demo = _load_clinical_demographics(data_root)
     splits_data = json.loads(splits_json.read_text(encoding="utf-8"))
     target_folds = (
         folds if folds is not None else sorted(int(k) for k in splits_data["folds"].keys())
@@ -290,7 +377,9 @@ def build_fold_spine_graphs(
             logger.warning("Skipping fold %d: missing Phase 2 radiomics split files", fold_id)
             continue
 
-        rad_cols = list(json.loads(sel_json.read_text(encoding="utf-8"))["selected_features"])
+        raw_sel = list(json.loads(sel_json.read_text(encoding="utf-8"))["selected_features"])
+        # Remove scan-FOV-confounded shape size/flatness features when intensity/texture exist
+        rad_cols = [c for c in raw_sel if "shape_" not in c] or raw_sel
         tr_df = pd.read_csv(tr_csv).merge(
             dos_df, on=["patient_id", "node_name"], how="left", suffixes=("", "_dos")
         )
@@ -330,17 +419,51 @@ def build_fold_spine_graphs(
         rad_scalers = _fit_mod_scalers(rad_cols)
         dose_scalers = _fit_mod_scalers(base_dose_cols)
 
+        # Fit clinical covariate imputation + scaler strictly inside labeled CT training fold
+        tr_ct_pids = sorted(
+            {
+                str(pid)
+                for pid in tr_unique.loc[is_ct_tr, "patient_id"].astype(str).tolist()
+                if str(pid) in clin_demo
+            }
+        )
+        has_clin_meta = len(tr_ct_pids) >= 2
+        if has_clin_meta:
+            tr_c_raw = np.array([clin_demo[pid] for pid in tr_ct_pids], dtype=np.float64)
+            clin_medians = np.nanmedian(tr_c_raw, axis=0)
+            clin_medians = np.where(np.isfinite(clin_medians), clin_medians, 0.0)
+            for col_j in range(3):
+                bad = ~np.isfinite(tr_c_raw[:, col_j])
+                tr_c_raw[bad, col_j] = clin_medians[col_j]
+            clin_scaler: StandardScaler | None = StandardScaler().fit(tr_c_raw)
+        else:
+            clin_medians = np.zeros(3, dtype=np.float64)
+            clin_scaler = None
+
+        def _transform_clin(pid_str: str) -> tuple[np.ndarray, bool]:
+            if not has_clin_meta or clin_scaler is None or pid_str not in clin_demo:
+                return np.zeros(3, dtype=np.float32), False
+            arr = np.array(clin_demo[pid_str], dtype=np.float64).reshape(1, 3)
+            for col_j in range(3):
+                if not np.isfinite(arr[0, col_j]):
+                    arr[0, col_j] = clin_medians[col_j]
+            scaled = np.clip(clin_scaler.transform(arr)[0], -5.0, 5.0).astype(np.float32)
+            return scaled, True
+
         def _convert_split(frame: pd.DataFrame) -> list[dict[str, Any]]:
             if frame.empty:
                 return []
             graphs: list[dict[str, Any]] = []
-            for _, pat_grp in frame.groupby("patient_id", sort=True):
+            for pid_val, pat_grp in frame.groupby("patient_id", sort=True):
+                c_vec, c_ok = _transform_clin(str(pid_val))
                 graphs.append(
                     build_patient_spine_graph(
                         pat_grp,
                         rad_cols=rad_cols,
                         dose_scalers=dose_scalers,
                         rad_scalers=rad_scalers,
+                        clin_vec=c_vec,
+                        has_clin_meta=c_ok,
                         baseline_fx=baseline_fx,
                         fractions=fractions,
                     )

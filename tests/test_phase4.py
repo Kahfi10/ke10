@@ -245,6 +245,9 @@ def test_phase4_end_to_end_7_models_table4_counterfactual_and_cli(tmp_path: Path
         folds=[0, 1],
         pi_epochs=18,
         vision_epochs=2,
+        repeated_cv_splits=2,
+        repeated_cv_repeats=2,
+        repeated_cv_vision_epochs=2,
         skip_3d_baselines=False,
         allow_cpu=True,
         overwrite=True,
@@ -262,18 +265,23 @@ def test_phase4_end_to_end_7_models_table4_counterfactual_and_cli(tmp_path: Path
     assert "perfold_instab_auroc" in t4_df.columns
     assert summary["counterfactual"]["monotonicity_frag_pct"] == 100.0
     assert summary["counterfactual"]["monotonicity_instab_pct"] == 100.0
+    assert Path(summary["repeated_cv"]["repeated_cv_csv"]).exists()
+    assert Path(summary["repeated_cv"]["repeated_cv_md"]).exists()
+    rcv_df = pd.read_csv(summary["repeated_cv"]["repeated_cv_csv"])
+    assert len(rcv_df) == len(MODEL_ORDER)
+    assert int(rcv_df["n_patients"].iloc[0]) == 26
 
     # Verify CLI & job_phase4 entrypoint delegation
     job_mod = importlib.import_module("job_phase4")
     cli_mod = importlib.import_module("scripts.run_phase4")
     with patch.object(job_mod, "ensure_phase4_packages"), patch.object(
-        job_mod, "ensure_phase4_v2_clean_graphs", return_value=False
+        job_mod, "ensure_phase4_v3_clean_graphs", return_value=False
     ), patch.object(cli_mod, "main", return_value=0) as mock_cli:
         assert job_mod.run() == 0
     mock_cli.assert_called_once_with([])
 
 
-def test_job_phase4_v2_migration_helper(tmp_path: Path) -> None:
+def test_job_phase4_v3_migration_helper(tmp_path: Path) -> None:
     job_mod = importlib.import_module("job_phase4")
     graph_dir = tmp_path / "outputs" / "phase3" / "graphs"
     out_dir = tmp_path / "outputs" / "phase4"
@@ -287,13 +295,13 @@ def test_job_phase4_v2_migration_helper(tmp_path: Path) -> None:
     (ckpt_dir / "pi_cmgt_fold_0_best.pt").write_bytes(b"stale")
 
     with patch("pi_cmgt.graph.spine_graph.build_fold_spine_graphs") as mock_build:
-        assert job_mod.ensure_phase4_v2_clean_graphs(tmp_path) is True
+        assert job_mod.ensure_phase4_v3_clean_graphs(tmp_path) is True
     mock_build.assert_called_once_with(tmp_path, overwrite=True)
     assert not out_dir.exists()
     assert not ckpt_dir.exists()
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    (out_dir / ".phase4_v2_ready").write_text("v2\n", encoding="utf-8")
+    (out_dir / ".phase4_v3_ready").write_text("v3\n", encoding="utf-8")
     with patch("pi_cmgt.graph.spine_graph.build_fold_spine_graphs") as mock_build:
-        assert job_mod.ensure_phase4_v2_clean_graphs(tmp_path) is False
+        assert job_mod.ensure_phase4_v3_clean_graphs(tmp_path) is False
     mock_build.assert_not_called()

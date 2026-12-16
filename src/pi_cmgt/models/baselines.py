@@ -26,7 +26,14 @@ def _aggregate_graph_nodes_to_patient_vec(
     mode: str = "morph",
 ) -> np.ndarray:
     """Aggregate per-vertebra node matrix into a fixed patient-level feature vector."""
-    if mode == "morph":
+    if mode == "clinical":
+        if bool(graph.get("has_clin_meta", False)) and "x_clin" in graph:
+            xc = graph["x_clin"].detach().cpu().numpy().astype(np.float64).ravel()
+            xm = graph["x_morph"].detach().cpu().numpy().astype(np.float64)
+            anat_stats = np.mean(xm[:, :2], axis=0) if xm.shape[1] >= 2 else np.zeros(2, dtype=np.float64)
+            return np.nan_to_num(np.concatenate([xc, anat_stats]), nan=0.0, posinf=0.0, neginf=0.0)
+        arr = graph["x_morph"].detach().cpu().numpy().astype(np.float64)
+    elif mode == "morph":
         arr = graph["x_morph"].detach().cpu().numpy().astype(np.float64)
     elif mode == "rad":
         arr = graph["x_rad"].detach().cpu().numpy().astype(np.float64)
@@ -43,9 +50,13 @@ def _aggregate_graph_nodes_to_patient_vec(
         raise ValueError(f"Unknown feature mode: {mode}")
 
     mean_v = np.mean(arr, axis=0)
-    max_v = np.max(arr, axis=0)
+    med_v = np.median(arr, axis=0)
+    max_dev = np.max(arr - med_v, axis=0) if arr.shape[0] > 1 else np.zeros_like(mean_v)
+    min_dev = np.min(arr - med_v, axis=0) if arr.shape[0] > 1 else np.zeros_like(mean_v)
     std_v = np.std(arr, axis=0) if arr.shape[0] > 1 else np.zeros_like(mean_v)
-    return np.nan_to_num(np.concatenate([mean_v, max_v, std_v]), nan=0.0, posinf=0.0, neginf=0.0)
+    return np.nan_to_num(
+        np.concatenate([mean_v, std_v, max_dev, min_dev]), nan=0.0, posinf=0.0, neginf=0.0
+    )
 
 
 def _fit_predict_tabular_binary(
@@ -141,8 +152,16 @@ def run_tabular_baseline_fold(
     ho_lbl = [g for g in holdout_graphs if g["has_clinical_label"]]
 
     X_tr = np.vstack([_aggregate_graph_nodes_to_patient_vec(g, mode=mode) for g in tr_lbl])
-    X_val = np.vstack([_aggregate_graph_nodes_to_patient_vec(g, mode=mode) for g in va_lbl])
-    X_ho = np.vstack([_aggregate_graph_nodes_to_patient_vec(g, mode=mode) for g in ho_lbl])
+    X_val = (
+        np.vstack([_aggregate_graph_nodes_to_patient_vec(g, mode=mode) for g in va_lbl])
+        if va_lbl
+        else np.empty((0, X_tr.shape[1]), dtype=np.float64)
+    )
+    X_ho = (
+        np.vstack([_aggregate_graph_nodes_to_patient_vec(g, mode=mode) for g in ho_lbl])
+        if ho_lbl
+        else np.empty((0, X_tr.shape[1]), dtype=np.float64)
+    )
 
     y_frag_tr = np.array([int(round(float(g["y_frag"]))) for g in tr_lbl], dtype=np.int32)
     y_inst_tr = np.array([int(round(float(g["y_instab"]))) for g in tr_lbl], dtype=np.int32)
@@ -221,7 +240,7 @@ def train_standard_gcn_fold(
 
     tr_batch = collate_spine_graphs(tr_lbl, device=device)
     va_batch = collate_spine_graphs(va_lbl, device=device)
-    ho_batch = collate_spine_graphs(ho_lbl, device=device)
+    ho_batch = collate_spine_graphs(ho_lbl, device=device) if ho_lbl else None
 
     in_dim = int(tr_batch["x_rad"].size(1) + tr_batch["x_dose"].size(1) + tr_batch["x_morph"].size(1))
     model = StandardGCNClassifier(in_dim=in_dim).to(device)
@@ -257,7 +276,11 @@ def train_standard_gcn_fold(
     model.eval()
     with torch.no_grad():
         vp = torch.sigmoid(model.forward_batch(va_batch)).cpu().numpy()
-        hp = torch.sigmoid(model.forward_batch(ho_batch)).cpu().numpy()
+        hp = (
+            torch.sigmoid(model.forward_batch(ho_batch)).cpu().numpy()
+            if ho_batch is not None
+            else np.empty((0, 2), dtype=np.float32)
+        )
 
     return {
         "val_frag": vp[:, 0],
@@ -388,6 +411,7 @@ def train_3d_vision_baseline_fold(
     epochs: int = 25,
     lr: float = 2e-4,
     seed: int = 42,
+    crop_cache: dict[tuple[str, tuple[int, int, int]], torch.Tensor] | None = None,
 ) -> dict[str, np.ndarray]:
     """Train end-to-end 3D CNN (3D ResNet or Phase-2 Swin-Encoder) on cropped CT volumes."""
     torch.manual_seed(seed)
@@ -408,13 +432,27 @@ def train_3d_vision_baseline_fold(
         yf: list[float] = []
         yi: list[float] = []
         for g in graphs:
-            p = _find_npz(str(g["patient_id"]))
-            if p is not None and p.exists():
-                xs.append(_load_patient_ct_tensor(p, target_shape=target_shape))
+            pid = str(g["patient_id"])
+            cache_k = (pid, target_shape)
+            if crop_cache is not None and cache_k in crop_cache:
+                xs.append(crop_cache[cache_k])
             else:
-                xs.append(torch.zeros((1, *target_shape), dtype=torch.float32))
+                p = _find_npz(pid)
+                if p is not None and p.exists():
+                    ten = _load_patient_ct_tensor(p, target_shape=target_shape)
+                else:
+                    ten = torch.zeros((1, *target_shape), dtype=torch.float32)
+                if crop_cache is not None:
+                    crop_cache[cache_k] = ten
+                xs.append(ten)
             yf.append(float(g["y_frag"]))
             yi.append(float(g["y_instab"]))
+        if not xs:
+            return (
+                torch.empty((0, 1, *target_shape), dtype=torch.float32),
+                torch.empty((0,), dtype=torch.float32),
+                torch.empty((0,), dtype=torch.float32),
+            )
         return (
             torch.stack(xs, dim=0),
             torch.tensor(yf, dtype=torch.float32),

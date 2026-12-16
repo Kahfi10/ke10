@@ -145,6 +145,7 @@ class PICMGTNet(nn.Module):
         d_dose: int,
         d_morph: int,
         *,
+        d_clin: int = 3,
         d_model: int = 32,
         n_heads: int = 2,
         n_gat_layers: int = 2,
@@ -152,6 +153,7 @@ class PICMGTNet(nn.Module):
     ) -> None:
         super().__init__()
         self.d_model = d_model
+        self.d_clin = d_clin
 
         # Disentangled Cross-Modality Radiomics Stems (CT vs MRI -> Shared Latent Space)
         self.ct_rad_enc = nn.Sequential(
@@ -238,6 +240,7 @@ class PICMGTNet(nn.Module):
             nn.Linear(max(8, d_model // 2), 2),
         )
         self.mono_slope_raw = nn.Parameter(torch.full((2,), -0.5))
+        self.clin_head = nn.Linear(d_clin, 2, bias=False)
 
         # Domain adversarial discriminator (CT vs MRI)
         self.domain_clf = nn.Sequential(
@@ -267,7 +270,7 @@ class PICMGTNet(nn.Module):
 
         # Modality-conditioned encoding of bone radiomics + scale-invariant spatial dose-morphology.
         # Global prescription escalation acts strictly through the monotonic EQD2 interaction head below.
-        lin_cols = min(6, x_dose.size(-1))
+        lin_cols = min(8, x_dose.size(-1))
         node_mask_col = node_mask.unsqueeze(-1)
         x_dose_lin = x_dose[:, :lin_cols] * node_mask_col
         node_counts = torch.zeros((batch_size, 1), device=x_dose.device, dtype=x_dose.dtype)
@@ -338,15 +341,24 @@ class PICMGTNet(nn.Module):
         vuln_weights = torch.sigmoid(self.vuln_gate(z_patient))
         dose_response = mono_slopes.unsqueeze(0) * vuln_weights * eqd2_pat.unsqueeze(-1)
 
+        x_clin = batch.get("x_clin")
+        has_clin = batch.get("has_clin_meta")
+        if x_clin is not None and has_clin is not None:
+            clin_delta = self.clin_head(x_clin) * has_clin.unsqueeze(-1)
+        else:
+            clin_delta = torch.zeros((batch_size, 2), device=x_rad.device, dtype=h_nodes.dtype)
+
         frag_logit = (
             self.patient_frag_head(z_patient).squeeze(-1)
             + 0.35 * pooled_node_risk[:, 0]
             + dose_response[:, 0]
+            + clin_delta[:, 0]
         )
         instab_logit = (
             self.patient_instab_head(z_patient).squeeze(-1)
             + 0.35 * pooled_node_risk[:, 1]
             + dose_response[:, 1]
+            + clin_delta[:, 1]
         )
 
         domain_logits = self.domain_clf(grad_reverse(z_patient, lambd=grl_lambda))
@@ -380,6 +392,8 @@ def collate_spine_graphs(
 
     y_frag_list: list[torch.Tensor] = []
     y_instab_list: list[torch.Tensor] = []
+    x_clin_list: list[torch.Tensor] = []
+    has_clin_list: list[float] = []
     has_label_list: list[bool] = []
     is_ct_graph_list: list[int] = []
 
@@ -400,6 +414,11 @@ def collate_spine_graphs(
 
         y_frag_list.append(g["y_frag"])
         y_instab_list.append(g["y_instab"])
+        xc = g.get("x_clin")
+        x_clin_list.append(
+            xc.reshape(-1) if isinstance(xc, torch.Tensor) else torch.zeros(3, dtype=torch.float32)
+        )
+        has_clin_list.append(1.0 if bool(g.get("has_clin_meta", False)) else 0.0)
         has_label_list.append(bool(g["has_clinical_label"]))
         is_ct_graph_list.append(int(g["is_ct"]))
 
@@ -429,6 +448,8 @@ def collate_spine_graphs(
         "batch_idx": torch.cat(batch_idx_list, dim=0).to(device),
         "y_frag": torch.stack(y_frag_list).to(device),
         "y_instab": torch.stack(y_instab_list).to(device),
+        "x_clin": torch.stack(x_clin_list).to(device),
+        "has_clin_meta": torch.tensor(has_clin_list, dtype=torch.float32, device=device),
         "has_label": torch.tensor(has_label_list, dtype=torch.bool, device=device),
         "is_ct_graph": torch.tensor(is_ct_graph_list, dtype=torch.long, device=device),
         "dose_scenarios": dose_scenarios_batched,

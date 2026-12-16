@@ -49,17 +49,17 @@ def ensure_phase4_packages() -> None:
         )
 
 
-def ensure_phase4_v2_clean_graphs(data_root: Path) -> bool:
-    """One-time Phase 4 v2 migration: rebuild Phase 3 graphs and purge stale v1 Phase 4 artifacts."""
+def ensure_phase4_v3_clean_graphs(data_root: Path) -> bool:
+    """One-time Phase 4 v3 migration: rebuild non-shape/anatomical/clinical graphs and purge stale outputs."""
     out_dir = data_root / "outputs" / "phase4"
-    marker = out_dir / ".phase4_v2_ready"
+    marker = out_dir / ".phase4_v3_ready"
     fold0 = data_root / "outputs" / "phase3" / "graphs" / "fold_0_graphs.pt"
     if marker.exists() or not fold0.exists():
         return False
 
     print(
-        "[Phase 4 v2] Rebuilding Phase 3 graphs (per-modality scaling + intra_spine_anomaly) "
-        "and clearing stale v1 Phase 4 checkpoints/outputs...",
+        "[Phase 4 v3] Rebuilding Phase 3 graphs (non-shape radiomics + anatomical levels + clinical covariates) "
+        "and clearing stale Phase 4 v2 checkpoints/outputs...",
         flush=True,
     )
     from pi_cmgt.graph.spine_graph import build_fold_spine_graphs
@@ -77,17 +77,22 @@ def run() -> int:
     from scripts import run_phase4
 
     data_root = default_computehub_data_root(None)
-    migrated = ensure_phase4_v2_clean_graphs(data_root)
+    migrated = ensure_phase4_v3_clean_graphs(data_root)
     exit_code = run_phase4.main([])
 
     out_dir = data_root / "outputs" / "phase4"
     if exit_code == 0 and (migrated or (out_dir / "table4_model_comparison.csv").exists()):
         out_dir.mkdir(parents=True, exist_ok=True)
-        (out_dir / ".phase4_v2_ready").write_text("v2\n", encoding="utf-8")
+        (out_dir / ".phase4_v3_ready").write_text("v3\n", encoding="utf-8")
     t4_md = out_dir / "table4_model_comparison.md"
     if t4_md.exists():
         print("\n=== Table 4: 7-Model Benchmark & Ablation Summary ===", flush=True)
         print(t4_md.read_text(encoding="utf-8"), flush=True)
+
+    rcv_md = out_dir / "table4_repeated_cv.md"
+    if rcv_md.exists():
+        print("\n=== Table 4B: Full-Cohort Repeated 5x5 Stratified CV ===", flush=True)
+        print(rcv_md.read_text(encoding="utf-8"), flush=True)
 
     cf_json = out_dir / "counterfactual_summary.json"
     if cf_json.exists():

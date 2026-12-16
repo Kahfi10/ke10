@@ -45,6 +45,24 @@ def build_parser() -> argparse.ArgumentParser:
         help="Training epochs per fold for 3D CNN / 3D Swin baselines (default: 25).",
     )
     parser.add_argument(
+        "--repeated-splits",
+        type=int,
+        default=5,
+        help="K splits for full-cohort Repeated Stratified CV (default: 5).",
+    )
+    parser.add_argument(
+        "--repeated-repeats",
+        type=int,
+        default=5,
+        help="Repeats for full-cohort Repeated Stratified CV (0 disables; default: 5).",
+    )
+    parser.add_argument(
+        "--repeated-vision-epochs",
+        type=int,
+        default=12,
+        help="Training epochs per Repeated CV fold for 3D CNN/Swin baselines (default: 12).",
+    )
+    parser.add_argument(
         "--skip-3d-baselines",
         action="store_true",
         help="Skip volumetric 3D ResNet/Swin-Encoder baselines (fast graph-only debug).",
@@ -76,6 +94,9 @@ def main(argv: list[str] | None = None) -> int:
         folds=args.folds,
         pi_epochs=args.pi_epochs,
         vision_epochs=args.vision_epochs,
+        repeated_cv_splits=args.repeated_splits,
+        repeated_cv_repeats=args.repeated_repeats,
+        repeated_cv_vision_epochs=args.repeated_vision_epochs,
         skip_3d_baselines=args.skip_3d_baselines,
         allow_cpu=args.allow_cpu,
         overwrite=args.overwrite,
