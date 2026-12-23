@@ -58,6 +58,59 @@ def _safe_auc(y_true: np.ndarray, y_prob: np.ndarray) -> float:
     return float(roc_auc_score(y_true, y_prob))
 
 
+def _fit_clinical_anchor(model: PICMGTNet, tr_lbl: list[dict[str, Any]], *, seed: int) -> bool:
+    """Initialize & freeze clin_anat_head from an in-fold class-balanced LR on [x_clin, anat].
+
+    The anchor mirrors the Clinical Baseline (LogReg) feature vector so the residual
+    branches start from a strong, calibrated logit instead of a random projection.
+    Returns True when the anchor was fitted and frozen.
+    """
+    from sklearn.linear_model import LogisticRegression
+
+    rows: list[np.ndarray] = []
+    yf: list[int] = []
+    yi: list[int] = []
+    for g in tr_lbl:
+        if not (bool(g.get("has_clin_meta", False)) and "x_clin" in g):
+            continue
+        xc = g["x_clin"].detach().cpu().numpy().astype(np.float64).reshape(-1)
+        xm = g["x_morph"].detach().cpu().numpy().astype(np.float64)
+        anat = np.mean(xm[:, :2], axis=0) if xm.shape[1] >= 2 else np.zeros(2, dtype=np.float64)
+        rows.append(np.nan_to_num(np.concatenate([xc, anat]), nan=0.0, posinf=0.0, neginf=0.0))
+        yf.append(int(round(float(g["y_frag"]))))
+        yi.append(int(round(float(g["y_instab"]))))
+    if len(rows) < 4:
+        return False
+    X = np.vstack(rows)
+    y_f = np.asarray(yf, dtype=np.int32)
+    y_i = np.asarray(yi, dtype=np.int32)
+    if len(np.unique(y_f)) < 2 or len(np.unique(y_i)) < 2:
+        return False
+
+    mean = X.mean(axis=0)
+    scale = X.std(axis=0)
+    scale = np.where(scale < 1e-6, 1.0, scale)
+    Xs = (X - mean) / scale
+    lr_f = LogisticRegression(C=0.2, max_iter=1000, class_weight="balanced", random_state=seed)
+    lr_i = LogisticRegression(C=0.2, max_iter=1000, class_weight="balanced", random_state=seed + 1)
+    lr_f.fit(Xs, y_f)
+    lr_i.fit(Xs, y_i)
+
+    w = np.stack([lr_f.coef_[0], lr_i.coef_[0]], axis=0).astype(np.float32)
+    b = np.array([lr_f.intercept_[0], lr_i.intercept_[0]], dtype=np.float32)
+    with torch.no_grad():
+        out_dim, in_dim = model.clin_anat_head.weight.shape
+        if in_dim != X.shape[1]:
+            return False
+        model.clin_anat_head.weight.copy_(torch.from_numpy(w))
+        model.clin_anat_head.bias.copy_(torch.from_numpy(b))
+        model.clin_mean.copy_(torch.from_numpy(mean.astype(np.float32)))
+        model.clin_scale.copy_(torch.from_numpy(scale.astype(np.float32)))
+    for p in model.clin_anat_head.parameters():
+        p.requires_grad = False
+    return True
+
+
 def train_pi_cmgt_fold(
     train_graphs: list[dict[str, Any]],
     val_graphs: list[dict[str, Any]],
@@ -75,6 +128,10 @@ def train_pi_cmgt_fold(
     lambda_da: float = 0.03,
     lambda_phys: float = 0.20,
     seed: int = 42,
+    use_graph: bool = True,
+    use_swin: bool = True,
+    use_dose: bool = True,
+    use_clinical_anchor: bool = True,
 ) -> dict[str, Any]:
     """Train Proposed Full PI-CMGT v4 (Clinical + 3D SwinUNETR + Trabecular Graph + Monotonic EQD2)."""
     torch.manual_seed(seed)
@@ -92,7 +149,7 @@ def train_pi_cmgt_fold(
         load_fold_swin_backbone(
             data_root, vision_fold_id, device=device, target_shape=(96, 96, 96), freeze_all=True
         )
-        if data_root is not None
+        if data_root is not None and use_swin
         else None
     )
     d_swin = int(swin_backbone.feat_dim) if swin_backbone is not None else 256
@@ -149,17 +206,25 @@ def train_pi_cmgt_fold(
         n_heads=2,
         n_gat_layers=1,
         dropout=0.45,
+        use_graph=use_graph,
+        use_swin=use_swin,
+        use_dose=use_dose,
     ).to(device)
 
-    clin_params = list(model.clin_anat_head.parameters())
-    swin_head_params = list(model.swin_head.parameters())
-    skip_ids = {id(p) for p in clin_params + swin_head_params}
-    graph_params = [p for p in model.parameters() if id(p) not in skip_ids]
+    anchor_fitted = False
+    if use_clinical_anchor:
+        anchor_fitted = _fit_clinical_anchor(model, tr_lbl, seed=seed)
+
+    clin_params = [p for p in model.clin_anat_head.parameters() if p.requires_grad]
+    swin_head_params = [p for p in model.swin_head.parameters() if p.requires_grad]
+    skip_ids = {id(p) for p in list(model.clin_anat_head.parameters()) + list(model.swin_head.parameters())}
+    graph_params = [p for p in model.parameters() if id(p) not in skip_ids and p.requires_grad]
     param_groups: list[dict[str, Any]] = [
-        {"params": clin_params, "lr": 5e-3, "weight_decay": 5e-3},
         {"params": graph_params, "lr": lr, "weight_decay": 3e-2},
         {"params": swin_head_params, "lr": 3e-4, "weight_decay": 1e-2},
     ]
+    if clin_params:
+        param_groups.insert(0, {"params": clin_params, "lr": 5e-3, "weight_decay": 5e-3})
     # Backbone is fully frozen for PI-CMGT, so no swin parameter group is added.
     # (Swin-Encoder baseline still fine-tunes Stage-4 through its own trainer.)
     opt = torch.optim.AdamW(param_groups)
@@ -304,6 +369,10 @@ def train_pi_cmgt_fold(
                 "n_heads": 2,
                 "n_gat_layers": 1,
                 "dropout": 0.45,
+                "use_graph": bool(use_graph),
+                "use_swin": bool(use_swin),
+                "use_dose": bool(use_dose),
+                "anchor_fitted": bool(anchor_fitted),
             },
             ckpt_path,
         )
@@ -383,6 +452,9 @@ def _export_xai_attention_and_counterfactuals(
             n_heads=int(ckpt_payload.get("n_heads", 2)),
             n_gat_layers=int(ckpt_payload.get("n_gat_layers", 1)),
             dropout=float(ckpt_payload.get("dropout", 0.45)),
+            use_graph=bool(ckpt_payload.get("use_graph", True)),
+            use_swin=bool(ckpt_payload.get("use_swin", True)),
+            use_dose=bool(ckpt_payload.get("use_dose", True)),
         ).to(device)
         model.load_state_dict({k: v.to(device) for k, v in ckpt_payload["state_dict"].items()})
         model.eval()
@@ -823,6 +895,14 @@ def _run_all_7_models_for_fold(
     return model_outputs, list(pi_res.get("history", []))
 
 
+ABLATION_SPECS: tuple[dict[str, Any], ...] = (
+    {"name": "Ablation: Anchor Only", "use_graph": False, "use_swin": False, "use_dose": False},
+    {"name": "Ablation: Anchor + Graph", "use_graph": True, "use_swin": False, "use_dose": False},
+    {"name": "Ablation: Anchor + Swin", "use_graph": False, "use_swin": True, "use_dose": False},
+    {"name": "Ablation: Anchor + Graph + Swin", "use_graph": True, "use_swin": True, "use_dose": False},
+)
+
+
 def run_repeated_cv_benchmark(
     data_root: Path,
     base_bundle: dict[str, Any],
@@ -869,8 +949,10 @@ def run_repeated_cv_benchmark(
     splits_list = list(rskf.split(np.zeros(len(ct_graphs)), strat_vec))
 
     # Store predictions[model][repeat][patient_idx] = (pf, pi)
+    ablation_names = [spec["name"] for spec in ABLATION_SPECS]
+    all_model_names = list(MODEL_ORDER) + ablation_names
     preds_map: dict[str, np.ndarray] = {
-        m: np.full((n_repeats, len(ct_graphs), 2), 0.5, dtype=np.float64) for m in MODEL_ORDER
+        m: np.full((n_repeats, len(ct_graphs), 2), 0.5, dtype=np.float64) for m in all_model_names
     }
 
     for split_idx, (tr_idx, va_idx) in enumerate(splits_list):
@@ -901,6 +983,29 @@ def run_repeated_cv_benchmark(
             for pos_idx, g_idx in enumerate(va_idx):
                 preds_map[mname][rep_id, int(g_idx), 0] = float(res["val_frag"][pos_idx])
                 preds_map[mname][rep_id, int(g_idx), 1] = float(res["val_instab"][pos_idx])
+
+        # Controlled ablations: same anchor init + graph/Swin/dose toggles, identical folds.
+        for spec in ABLATION_SPECS:
+            ab_res = train_pi_cmgt_fold(
+                tr_g,
+                va_g,
+                [],
+                feature_dims=fdims,
+                ckpt_path=None,
+                data_root=data_root,
+                vision_fold_id=0,
+                crop_cache=crop_cache,
+                device=device,
+                epochs=pi_epochs,
+                seed=1000 + rep_id * 100 + fold_id,
+                use_graph=spec["use_graph"],
+                use_swin=spec["use_swin"],
+                use_dose=spec["use_dose"],
+            )
+            for pos_idx, g_idx in enumerate(va_idx):
+                preds_map[spec["name"]][rep_id, int(g_idx), 0] = float(ab_res["val_frag"][pos_idx])
+                preds_map[spec["name"]][rep_id, int(g_idx), 1] = float(ab_res["val_instab"][pos_idx])
+
         if fold_id == n_splits - 1:
             print(
                 f"[Repeated CV] Repeat {rep_id + 1}/{n_repeats} ({n_splits} folds) selesai",
@@ -912,7 +1017,7 @@ def run_repeated_cv_benchmark(
     prop_ens_i = preds_map[prop_name][:, :, 1].mean(axis=0)
 
     rcv_rows: list[dict[str, Any]] = []
-    for mname in MODEL_ORDER:
+    for mname in all_model_names:
         rep_f_aucs, rep_i_aucs, rep_m_aucs = [], [], []
         rep_auprcs, rep_f1s, rep_briers, rep_eces = [], [], [], []
         for rep_id in range(n_repeats):

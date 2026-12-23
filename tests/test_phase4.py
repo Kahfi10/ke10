@@ -23,7 +23,7 @@ from pi_cmgt.models.pi_cmgt import (
     compute_mmd_loss,
     compute_monotonicity_loss,
 )
-from pi_cmgt.models.trainer import MODEL_ORDER, run_phase4_benchmark_and_training
+from pi_cmgt.models.trainer import ABLATION_SPECS, MODEL_ORDER, run_phase4_benchmark_and_training
 
 
 def _make_synthetic_graph(
@@ -186,6 +186,26 @@ def test_pi_cmgt_clinical_anchor_gate_starts_closed() -> None:
     assert all(p.requires_grad for p in model.clin_anat_head.parameters())
 
 
+def test_pi_cmgt_clinical_anchor_is_frozen_after_fit() -> None:
+    """In-fold LR anchor: fitted weights frozen, buffers stored for inference."""
+    from pi_cmgt.models.trainer import _fit_clinical_anchor
+
+    rng = np.random.default_rng(3)
+    tr_lbl = []
+    for i in range(16):
+        g = _make_synthetic_graph(
+            f"A{i}", is_ct=True, has_label=True, y_frag=i % 2, y_instab=(i // 2) % 2,
+            n_nodes=3, d_rad=8, d_dose=12, d_morph=5, rng=rng,
+        )
+        g["x_clin"] = torch.from_numpy(rng.normal(0.0, 1.0, size=3).astype(np.float32))
+        g["has_clin_meta"] = True
+        tr_lbl.append(g)
+    model = PICMGTNet(d_rad=8, d_dose=12, d_morph=5, d_clin=3, d_swin=32, d_model=16, n_heads=2, n_gat_layers=1)
+    assert _fit_clinical_anchor(model, tr_lbl, seed=42) is True
+    assert all(not p.requires_grad for p in model.clin_anat_head.parameters())
+    assert float(model.clin_scale.min()) > 0.0
+
+
 def test_phase4_end_to_end_7_models_table4_counterfactual_and_cli(tmp_path: Path) -> None:
     data_root = tmp_path / "data"
     graph_dir = data_root / "outputs" / "phase3" / "graphs"
@@ -286,8 +306,9 @@ def test_phase4_end_to_end_7_models_table4_counterfactual_and_cli(tmp_path: Path
     assert Path(summary["repeated_cv"]["repeated_cv_csv"]).exists()
     assert Path(summary["repeated_cv"]["repeated_cv_md"]).exists()
     rcv_df = pd.read_csv(summary["repeated_cv"]["repeated_cv_csv"])
-    assert len(rcv_df) == len(MODEL_ORDER)
+    assert len(rcv_df) == len(MODEL_ORDER) + len(ABLATION_SPECS)
     assert int(rcv_df["n_patients"].iloc[0]) == 26
+    assert set(spec["name"] for spec in ABLATION_SPECS).issubset(set(rcv_df["model"]))
 
     # Verify CLI & job_phase4 entrypoint delegation
     job_mod = importlib.import_module("job_phase4")
@@ -296,6 +317,8 @@ def test_phase4_end_to_end_7_models_table4_counterfactual_and_cli(tmp_path: Path
         job_mod, "ensure_phase4_v4_clean_graphs", return_value=False
     ), patch.object(
         job_mod, "ensure_phase4_v5_clean_outputs", return_value=False
+    ), patch.object(
+        job_mod, "ensure_phase4_v6_clean_outputs", return_value=False
     ), patch.object(cli_mod, "main", return_value=0) as mock_cli:
         assert job_mod.run() == 0
     mock_cli.assert_called_once_with([])
@@ -343,3 +366,21 @@ def test_job_phase4_v5_migration_helper(tmp_path: Path) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / ".phase4_v5_ready").write_text("v5\n", encoding="utf-8")
     assert job_mod.ensure_phase4_v5_clean_outputs(tmp_path) is False
+
+
+def test_job_phase4_v6_migration_helper(tmp_path: Path) -> None:
+    job_mod = importlib.import_module("job_phase4")
+    out_dir = tmp_path / "outputs" / "phase4"
+    ckpt_dir = tmp_path / "checkpoints" / "pi_cmgt"
+    out_dir.mkdir(parents=True)
+    ckpt_dir.mkdir(parents=True)
+    (out_dir / "table4_model_comparison.csv").write_text("stale", encoding="utf-8")
+    (ckpt_dir / "pi_cmgt_fold_0_best.pt").write_bytes(b"stale")
+
+    assert job_mod.ensure_phase4_v6_clean_outputs(tmp_path) is True
+    assert not out_dir.exists()
+    assert not ckpt_dir.exists()
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / ".phase4_v6_ready").write_text("v6\n", encoding="utf-8")
+    assert job_mod.ensure_phase4_v6_clean_outputs(tmp_path) is False

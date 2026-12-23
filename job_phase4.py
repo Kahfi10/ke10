@@ -93,6 +93,22 @@ def ensure_phase4_v5_clean_outputs(data_root: Path) -> bool:
     return True
 
 
+def ensure_phase4_v6_clean_outputs(data_root: Path) -> bool:
+    """One-time Phase 4 v6 migration: clear v5 outputs/checkpoints for the LR-anchored model."""
+    out_dir = data_root / "outputs" / "phase4"
+    marker = out_dir / ".phase4_v6_ready"
+    if marker.exists():
+        return False
+    print(
+        "[Phase 4 v6] Clearing stale Phase 4 outputs/checkpoints (frozen LR clinical anchor + "
+        "controlled component ablations)...",
+        flush=True,
+    )
+    shutil.rmtree(out_dir, ignore_errors=True)
+    shutil.rmtree(data_root / "checkpoints" / "pi_cmgt", ignore_errors=True)
+    return True
+
+
 def run() -> int:
     """Execute end-to-end Phase 4 PI-CMGT training, 7-model benchmark, XAI, and counterfactuals."""
     ensure_phase4_packages()
@@ -102,13 +118,17 @@ def run() -> int:
     data_root = default_computehub_data_root(None)
     migrated = ensure_phase4_v4_clean_graphs(data_root)
     migrated_v5 = ensure_phase4_v5_clean_outputs(data_root)
+    migrated_v6 = ensure_phase4_v6_clean_outputs(data_root)
     exit_code = run_phase4.main([])
 
     out_dir = data_root / "outputs" / "phase4"
-    if exit_code == 0 and (migrated or migrated_v5 or (out_dir / "table4_model_comparison.csv").exists()):
+    if exit_code == 0 and (
+        migrated or migrated_v5 or migrated_v6 or (out_dir / "table4_model_comparison.csv").exists()
+    ):
         out_dir.mkdir(parents=True, exist_ok=True)
         (out_dir / ".phase4_v4_ready").write_text("v4\n", encoding="utf-8")
         (out_dir / ".phase4_v5_ready").write_text("v5\n", encoding="utf-8")
+        (out_dir / ".phase4_v6_ready").write_text("v6\n", encoding="utf-8")
     t4_md = out_dir / "table4_model_comparison.md"
     if t4_md.exists():
         print("\n=== Table 4: 7-Model Benchmark & Ablation Summary ===", flush=True)
