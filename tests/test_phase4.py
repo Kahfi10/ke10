@@ -174,6 +174,18 @@ def test_pi_cmgt_architecture_losses_and_fov_masking() -> None:
     (out["frag_logit"].sum() + out["domain_logits"].sum() + l_ax).backward()
 
 
+def test_pi_cmgt_clinical_anchor_gate_starts_closed() -> None:
+    """Residual gates start near zero so the clinical anchor dominates at initialization."""
+    model = PICMGTNet(
+        d_rad=8, d_dose=12, d_morph=5, d_clin=3, d_swin=32, d_model=16, n_heads=2, n_gat_layers=1
+    )
+    res_gate = torch.sigmoid(model.res_gate_raw).detach()
+    dose_gate = torch.sigmoid(model.dose_gate_raw).detach()
+    assert float(res_gate.max()) < 0.05
+    assert float(dose_gate.min()) > 0.2
+    assert all(p.requires_grad for p in model.clin_anat_head.parameters())
+
+
 def test_phase4_end_to_end_7_models_table4_counterfactual_and_cli(tmp_path: Path) -> None:
     data_root = tmp_path / "data"
     graph_dir = data_root / "outputs" / "phase3" / "graphs"
@@ -282,6 +294,8 @@ def test_phase4_end_to_end_7_models_table4_counterfactual_and_cli(tmp_path: Path
     cli_mod = importlib.import_module("scripts.run_phase4")
     with patch.object(job_mod, "ensure_phase4_packages"), patch.object(
         job_mod, "ensure_phase4_v4_clean_graphs", return_value=False
+    ), patch.object(
+        job_mod, "ensure_phase4_v5_clean_outputs", return_value=False
     ), patch.object(cli_mod, "main", return_value=0) as mock_cli:
         assert job_mod.run() == 0
     mock_cli.assert_called_once_with([])
@@ -311,3 +325,21 @@ def test_job_phase4_v4_migration_helper(tmp_path: Path) -> None:
     with patch("pi_cmgt.graph.spine_graph.build_fold_spine_graphs") as mock_build:
         assert job_mod.ensure_phase4_v4_clean_graphs(tmp_path) is False
     mock_build.assert_not_called()
+
+
+def test_job_phase4_v5_migration_helper(tmp_path: Path) -> None:
+    job_mod = importlib.import_module("job_phase4")
+    out_dir = tmp_path / "outputs" / "phase4"
+    ckpt_dir = tmp_path / "checkpoints" / "pi_cmgt"
+    out_dir.mkdir(parents=True)
+    ckpt_dir.mkdir(parents=True)
+    (out_dir / "table4_model_comparison.csv").write_text("stale", encoding="utf-8")
+    (ckpt_dir / "pi_cmgt_fold_0_best.pt").write_bytes(b"stale")
+
+    assert job_mod.ensure_phase4_v5_clean_outputs(tmp_path) is True
+    assert not out_dir.exists()
+    assert not ckpt_dir.exists()
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / ".phase4_v5_ready").write_text("v5\n", encoding="utf-8")
+    assert job_mod.ensure_phase4_v5_clean_outputs(tmp_path) is False

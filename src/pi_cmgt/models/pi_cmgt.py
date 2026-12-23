@@ -246,11 +246,15 @@ class PICMGTNet(nn.Module):
         self.swin_head = nn.Sequential(
             nn.LayerNorm(d_swin),
             nn.Dropout(dropout),
-            nn.Linear(d_swin, 32),
+            nn.Linear(d_swin, 16),
             nn.GELU(),
             nn.Dropout(dropout),
-            nn.Linear(32, 2),
+            nn.Linear(16, 2),
         )
+        # Residual gates start near zero so the clinical anchor dominates until
+        # graph/Swin/dose branches prove useful on the training fold.
+        self.res_gate_raw = nn.Parameter(torch.full((2,), -4.0))
+        self.dose_gate_raw = nn.Parameter(torch.full((2,), -0.5))
 
         # Domain adversarial discriminator (CT vs MRI)
         self.domain_clf = nn.Sequential(
@@ -375,8 +379,18 @@ class PICMGTNet(nn.Module):
         graph_frag = self.patient_frag_head(z_patient).squeeze(-1) + 0.35 * pooled_node_risk[:, 0]
         graph_instab = self.patient_instab_head(z_patient).squeeze(-1) + 0.35 * pooled_node_risk[:, 1]
 
-        frag_logit = clin_delta[:, 0] + swin_delta[:, 0] + 0.5 * graph_frag + dose_response[:, 0]
-        instab_logit = clin_delta[:, 1] + swin_delta[:, 1] + 0.5 * graph_instab + dose_response[:, 1]
+        res_gate = torch.sigmoid(self.res_gate_raw)
+        dose_gate = torch.sigmoid(self.dose_gate_raw)
+        frag_logit = (
+            clin_delta[:, 0]
+            + res_gate[0] * (swin_delta[:, 0] + 0.5 * graph_frag)
+            + dose_gate[0] * dose_response[:, 0]
+        )
+        instab_logit = (
+            clin_delta[:, 1]
+            + res_gate[1] * (swin_delta[:, 1] + 0.5 * graph_instab)
+            + dose_gate[1] * dose_response[:, 1]
+        )
 
         domain_logits = self.domain_clf(grad_reverse(z_patient, lambd=grl_lambda))
 

@@ -249,8 +249,13 @@ def train_standard_gcn_fold(
 
     best_loss = float("inf")
     best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+    # Leak-free: average weights over the last quarter of epochs instead of picking
+    # the epoch with lowest validation loss (val fold is never used for selection).
+    swa_k = max(1, epochs // 4)
+    swa_state: dict[str, torch.Tensor] | None = None
+    swa_count = 0
 
-    for _ in range(epochs):
+    for ep in range(1, epochs + 1):
         model.train()
         opt.zero_grad(set_to_none=True)
         logits = model.forward_batch(tr_batch)
@@ -261,17 +266,19 @@ def train_standard_gcn_fold(
         opt.step()
         sched.step()
 
-        model.eval()
-        with torch.no_grad():
-            v_logits = model.forward_batch(va_batch)
-            v_loss = float(
-                compute_focal_bce_loss(v_logits[:, 0], va_batch["y_frag"])
-                + compute_focal_bce_loss(v_logits[:, 1], va_batch["y_instab"])
-            )
-            if v_loss < best_loss:
-                best_loss = v_loss
-                best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+        if ep > epochs - swa_k:
+            cur = {k: v.detach().float().cpu() for k, v in model.state_dict().items()}
+            if swa_state is None:
+                swa_state = cur
+            else:
+                for k in swa_state:
+                    swa_state[k] += cur[k]
+            swa_count += 1
 
+    if swa_state is not None and swa_count > 0:
+        best_state = {k: (v / swa_count).to(dtype=torch.float32) for k, v in swa_state.items()}
+    else:
+        best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
     model.load_state_dict({k: v.to(device) for k, v in best_state.items()})
     model.eval()
     with torch.no_grad():
@@ -438,19 +445,24 @@ def load_fold_swin_backbone(
     *,
     device: str | torch.device = "cpu",
     target_shape: tuple[int, int, int] = (96, 96, 96),
+    freeze_all: bool = False,
 ) -> SwinEncoder3DClassifier:
-    """Load Phase 2 SwinUNETR encoder with early stages frozen and Stage-4 unfrozen."""
+    """Load Phase 2 SwinUNETR encoder; freeze_all=True keeps the whole 3D encoder frozen."""
     ckpt = Path(data_root) / "checkpoints" / "segmentation" / f"seg_swinunetr_fold_{fold_id}_best.pt"
     model = SwinEncoder3DClassifier(swin_ckpt=ckpt, patch_size=target_shape).to(device)
     if getattr(model, "use_monai_swin", False):
         for p in model.swin_vit.parameters():
             p.requires_grad = False
-        if hasattr(model.swin_vit, "layers4"):
-            for p in model.swin_vit.layers4.parameters():
-                p.requires_grad = True
-        elif hasattr(model.swin_vit, "layers") and len(model.swin_vit.layers) > 0:
-            for p in model.swin_vit.layers[-1].parameters():
-                p.requires_grad = True
+        if not freeze_all:
+            if hasattr(model.swin_vit, "layers4"):
+                for p in model.swin_vit.layers4.parameters():
+                    p.requires_grad = True
+            elif hasattr(model.swin_vit, "layers") and len(model.swin_vit.layers) > 0:
+                for p in model.swin_vit.layers[-1].parameters():
+                    p.requires_grad = True
+    if freeze_all:
+        for p in model.parameters():
+            p.requires_grad = False
     return model
 
 
@@ -526,8 +538,12 @@ def train_3d_vision_baseline_fold(
     best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
     rng = np.random.default_rng(seed)
 
+    swa_k = max(1, epochs // 4)
+    swa_state: dict[str, torch.Tensor] | None = None
+    swa_count = 0
+
     batch_sz = 4 if backbone == "resnet3d" else 2
-    for _ in range(epochs):
+    for ep in range(1, epochs + 1):
         model.train()
         perm = rng.permutation(len(X_tr))
         for start in range(0, len(perm), batch_sz):
@@ -550,27 +566,19 @@ def train_3d_vision_baseline_fold(
             opt.step()
         sched.step()
 
-        model.eval()
-        v_losses: list[float] = []
-        with torch.no_grad():
-            for s in range(0, len(X_va), batch_sz):
-                vx = X_va[s : s + batch_sz].to(device)
-                vyf = yf_va[s : s + batch_sz].to(device)
-                vyi = yi_va[s : s + batch_sz].to(device)
-                if use_amp:
-                    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-                        vo = model(vx)
-                else:
-                    vo = model(vx)
-                vl = compute_focal_bce_loss(vo[:, 0].float(), vyf) + compute_focal_bce_loss(
-                    vo[:, 1].float(), vyi
-                )
-                v_losses.append(float(vl.cpu()))
-        mean_vl = float(np.mean(v_losses)) if v_losses else 0.0
-        if mean_vl < best_loss:
-            best_loss = mean_vl
-            best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+        if ep > epochs - swa_k:
+            cur = {k: v.detach().float().cpu() for k, v in model.state_dict().items()}
+            if swa_state is None:
+                swa_state = cur
+            else:
+                for k in swa_state:
+                    swa_state[k] += cur[k]
+            swa_count += 1
 
+    if swa_state is not None and swa_count > 0:
+        best_state = {k: (v / swa_count).to(dtype=torch.float32) for k, v in swa_state.items()}
+    else:
+        best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
     model.load_state_dict({k: v.to(device) for k, v in best_state.items()})
     model.eval()
 

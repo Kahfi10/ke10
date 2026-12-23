@@ -86,9 +86,11 @@ def train_pi_cmgt_fold(
     ho_lbl = [g for g in holdout_graphs if g["has_clinical_label"]]
 
     use_amp = str(device) == "cuda" or (isinstance(device, torch.device) and device.type == "cuda")
+    # 3D encoder stays fully frozen for PI-CMGT: only the 768-d projection head adapts
+    # on small folds (~35 labeled patients), preventing Swin overfitting.
     swin_backbone = (
         load_fold_swin_backbone(
-            data_root, vision_fold_id, device=device, target_shape=(96, 96, 96)
+            data_root, vision_fold_id, device=device, target_shape=(96, 96, 96), freeze_all=True
         )
         if data_root is not None
         else None
@@ -158,19 +160,8 @@ def train_pi_cmgt_fold(
         {"params": graph_params, "lr": lr, "weight_decay": 3e-2},
         {"params": swin_head_params, "lr": 3e-4, "weight_decay": 1e-2},
     ]
-    swin_tuned_names: set[str] = set()
-    if swin_backbone is not None:
-        swin_tuned_pairs = [
-            (name, p)
-            for name, p in swin_backbone.named_parameters()
-            if p.requires_grad and not name.startswith(("head.", "proxy_encoder.head."))
-        ]
-        if swin_tuned_pairs:
-            swin_tuned_names = {n for n, _ in swin_tuned_pairs}
-            param_groups.append(
-                {"params": [p for _, p in swin_tuned_pairs], "lr": 2e-4, "weight_decay": 1e-2}
-            )
-
+    # Backbone is fully frozen for PI-CMGT, so no swin parameter group is added.
+    # (Swin-Encoder baseline still fine-tunes Stage-4 through its own trainer.)
     opt = torch.optim.AdamW(param_groups)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs))
 
@@ -179,18 +170,11 @@ def train_pi_cmgt_fold(
     y_vf_np = np.array([int(round(float(g["y_frag"]))) for g in va_lbl], dtype=np.int32)
     y_vi_np = np.array([int(round(float(g["y_instab"]))) for g in va_lbl], dtype=np.int32)
 
-    best_val_loss = float("inf")
-    warmup_ep = min(6, max(1, epochs // 3))
-    best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
-    best_swin_state: dict[str, torch.Tensor] = (
-        {
-            k: v.detach().cpu().clone()
-            for k, v in swin_backbone.state_dict().items()
-            if k in swin_tuned_names
-        }
-        if swin_backbone is not None and swin_tuned_names
-        else {}
-    )
+    # Leak-free model selection: validation fold is never used to pick a checkpoint.
+    # We average weights over the final tail epochs (SWA) instead.
+    swa_k = max(1, epochs // 4)
+    swa_state: dict[str, torch.Tensor] | None = None
+    swa_count = 0
     history_rows: list[dict[str, Any]] = []
 
     lbl_batch_sz = max(4, min(8, len(tr_lbl)))
@@ -261,7 +245,7 @@ def train_pi_cmgt_fold(
 
         sched.step()
 
-        # Validation evaluation
+        # Validation is logged for diagnostics only; never used for selection.
         model.eval()
         if swin_backbone is not None:
             swin_backbone.eval()
@@ -276,15 +260,15 @@ def train_pi_cmgt_fold(
             pi = torch.sigmoid(v_out["instab_logit"]).cpu().numpy()
             auc_f = _safe_auc(y_vf_np, pf)
             auc_i = _safe_auc(y_vi_np, pi)
-            if epoch == warmup_ep or (epoch > warmup_ep and v_loss < best_val_loss):
-                best_val_loss = v_loss
-                best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
-                if swin_backbone is not None and swin_tuned_names:
-                    best_swin_state = {
-                        k: v.detach().cpu().clone()
-                        for k, v in swin_backbone.state_dict().items()
-                        if k in swin_tuned_names
-                    }
+
+        if epoch > epochs - swa_k:
+            cur = {k: v.detach().float().cpu() for k, v in model.state_dict().items()}
+            if swa_state is None:
+                swa_state = cur
+            else:
+                for k in swa_state:
+                    swa_state[k] += cur[k]
+            swa_count += 1
 
         if epoch % 10 == 0 or epoch == epochs:
             history_rows.append(
@@ -297,12 +281,21 @@ def train_pi_cmgt_fold(
                 }
             )
 
+    # Finalize SWA-averaged weights (rolled back into the model) and an empty
+    # frozen-backbone state so checkpoints reconstruct identically at inference.
+    if swa_state is not None and swa_count > 0:
+        best_state = {k: (v / swa_count).to(dtype=torch.float32) for k, v in swa_state.items()}
+    else:
+        best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+    best_swin_state: dict[str, torch.Tensor] = {}
+
     if ckpt_path is not None:
         ckpt_path.parent.mkdir(parents=True, exist_ok=True)
         torch.save(
             {
                 "state_dict": best_state,
                 "swin_trainable_state": best_swin_state,
+                "use_swin": swin_backbone is not None,
                 "vision_fold_id": int(vision_fold_id),
                 "feature_dims": feature_dims,
                 "d_clin": int(feature_dims.get("clin", 3)),
@@ -317,10 +310,11 @@ def train_pi_cmgt_fold(
 
     model.load_state_dict({k: v.to(device) for k, v in best_state.items()})
     model.eval()
-    if swin_backbone is not None:
+    if swin_backbone is not None and best_swin_state:
         swin_backbone.load_state_dict(
             {k: v.to(device) for k, v in best_swin_state.items()}, strict=False
         )
+    if swin_backbone is not None:
         swin_backbone.eval()
 
     with torch.no_grad():
@@ -395,14 +389,16 @@ def _export_xai_attention_and_counterfactuals(
 
         swin_state = ckpt_payload.get("swin_trainable_state", {})
         swin_bb = None
-        if swin_state:
+        if swin_state or ckpt_payload.get("use_swin", False):
             swin_bb = load_fold_swin_backbone(
                 data_root,
                 int(ckpt_payload.get("vision_fold_id", fold_id)),
                 device=device,
                 target_shape=(96, 96, 96),
+                freeze_all=True,
             )
-            swin_bb.load_state_dict({k: v.to(device) for k, v in swin_state.items()}, strict=False)
+            if swin_state:
+                swin_bb.load_state_dict({k: v.to(device) for k, v in swin_state.items()}, strict=False)
             swin_bb.eval()
 
         def _eval_z_swin(graphs_in: list[dict[str, Any]]) -> torch.Tensor | None:
