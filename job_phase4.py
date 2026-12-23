@@ -12,6 +12,7 @@ import importlib
 import json
 import os
 import shutil
+import site
 import subprocess
 import sys
 from pathlib import Path
@@ -28,7 +29,8 @@ for path_str in (str(REPO_ROOT), str(SRC_DIR)):
         sys.path.insert(0, path_str)
 
 REQUIRED_PHASE4_PKGS = (
-    ("monai", "monai>=1.3"),
+    # monai>=1.6 requires torch>=2.8, which would replace ComputeHub's built-in torch 2.5.1.
+    ("monai", "monai>=1.3,<1.6"),
     ("scipy", "scipy>=1.12"),
     ("sklearn", "scikit-learn>=1.4"),
     ("pandas", "pandas>=2.1"),
@@ -37,6 +39,9 @@ REQUIRED_PHASE4_PKGS = (
 
 def ensure_phase4_packages() -> None:
     """Ensure Phase 4 packages are importable on ComputeHub without reinstalling torch."""
+    # ComputeHub installs pip packages into /persist/.local; make them visible in this process.
+    site.addsitedir(site.getusersitepackages())
+    importlib.invalidate_caches()
     missing = [
         spec
         for mod_name, spec in REQUIRED_PHASE4_PKGS
@@ -47,6 +52,8 @@ def ensure_phase4_packages() -> None:
         subprocess.check_call(
             [sys.executable, "-m", "pip", "install", "--upgrade-strategy", "only-if-needed", *missing]
         )
+        site.addsitedir(site.getusersitepackages())
+        importlib.invalidate_caches()
 
 
 def ensure_phase4_v4_clean_graphs(data_root: Path) -> bool:

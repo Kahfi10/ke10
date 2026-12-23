@@ -29,7 +29,8 @@ for path_str in (str(REPO_ROOT), str(SRC_DIR)):
 
 # Never reinstall torch/torchvision on ComputeHub (uses built-in PyTorch + CUDA 12.1)
 REQUIRED_PHASE2_PKGS = (
-    ("monai", "monai>=1.3"),
+    # monai>=1.6 requires torch>=2.8, which would replace ComputeHub's built-in torch 2.5.1.
+    ("monai", "monai>=1.3,<1.6"),
     ("totalsegmentator", "TotalSegmentator>=2.2"),
     ("nibabel", "nibabel>=5.2"),
     ("SimpleITK", "SimpleITK>=2.3"),
@@ -39,6 +40,9 @@ REQUIRED_PHASE2_PKGS = (
 
 def ensure_phase2_packages() -> None:
     """Install missing Phase 2 medical packages and attempt optional PyRadiomics install."""
+    # ComputeHub installs pip packages into /persist/.local; make them visible before find_spec.
+    site.addsitedir(site.getusersitepackages())
+    importlib.invalidate_caches()
     missing = [
         spec
         for mod_name, spec in REQUIRED_PHASE2_PKGS
