@@ -23,7 +23,12 @@ from pi_cmgt.models.pi_cmgt import (
     compute_mmd_loss,
     compute_monotonicity_loss,
 )
-from pi_cmgt.models.trainer import ABLATION_SPECS, MODEL_ORDER, run_phase4_benchmark_and_training
+from pi_cmgt.models.trainer import (
+    ABLATION_SPECS,
+    FEATURE_FUSION_NAMES,
+    MODEL_ORDER,
+    run_phase4_benchmark_and_training,
+)
 
 
 def _make_synthetic_graph(
@@ -306,9 +311,10 @@ def test_phase4_end_to_end_7_models_table4_counterfactual_and_cli(tmp_path: Path
     assert Path(summary["repeated_cv"]["repeated_cv_csv"]).exists()
     assert Path(summary["repeated_cv"]["repeated_cv_md"]).exists()
     rcv_df = pd.read_csv(summary["repeated_cv"]["repeated_cv_csv"])
-    assert len(rcv_df) == len(MODEL_ORDER) + len(ABLATION_SPECS)
+    assert len(rcv_df) == len(MODEL_ORDER) + len(ABLATION_SPECS) + len(FEATURE_FUSION_NAMES)
     assert int(rcv_df["n_patients"].iloc[0]) == 26
     assert set(spec["name"] for spec in ABLATION_SPECS).issubset(set(rcv_df["model"]))
+    assert set(FEATURE_FUSION_NAMES).issubset(set(rcv_df["model"]))
 
     # Verify CLI & job_phase4 entrypoint delegation
     job_mod = importlib.import_module("job_phase4")
@@ -319,6 +325,8 @@ def test_phase4_end_to_end_7_models_table4_counterfactual_and_cli(tmp_path: Path
         job_mod, "ensure_phase4_v5_clean_outputs", return_value=False
     ), patch.object(
         job_mod, "ensure_phase4_v6_clean_outputs", return_value=False
+    ), patch.object(
+        job_mod, "ensure_phase4_v7_clean_outputs", return_value=False
     ), patch.object(cli_mod, "main", return_value=0) as mock_cli:
         assert job_mod.run() == 0
     mock_cli.assert_called_once_with([])
@@ -384,3 +392,21 @@ def test_job_phase4_v6_migration_helper(tmp_path: Path) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / ".phase4_v6_ready").write_text("v6\n", encoding="utf-8")
     assert job_mod.ensure_phase4_v6_clean_outputs(tmp_path) is False
+
+
+def test_job_phase4_v7_migration_helper(tmp_path: Path) -> None:
+    job_mod = importlib.import_module("job_phase4")
+    out_dir = tmp_path / "outputs" / "phase4"
+    ckpt_dir = tmp_path / "checkpoints" / "pi_cmgt"
+    out_dir.mkdir(parents=True)
+    ckpt_dir.mkdir(parents=True)
+    (out_dir / "table4_model_comparison.csv").write_text("stale", encoding="utf-8")
+    (ckpt_dir / "pi_cmgt_fold_0_best.pt").write_bytes(b"stale")
+
+    assert job_mod.ensure_phase4_v7_clean_outputs(tmp_path) is True
+    assert not out_dir.exists()
+    assert not ckpt_dir.exists()
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / ".phase4_v7_ready").write_text("v7\n", encoding="utf-8")
+    assert job_mod.ensure_phase4_v7_clean_outputs(tmp_path) is False

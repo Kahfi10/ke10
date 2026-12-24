@@ -46,6 +46,24 @@ def _aggregate_graph_nodes_to_patient_vec(
             ],
             axis=1,
         ).astype(np.float64)
+    elif mode == "feature_fusion":
+        # Patient-level feature fusion: [clin, anat] + mean/median/std of radiomics + dose
+        # (+ EQD2 at baseline 25 fx), so the tabular learner sees both graph summaries and dose.
+        xm = graph["x_morph"].detach().cpu().numpy().astype(np.float64)
+        anat = np.mean(xm[:, :2], axis=0) if xm.shape[1] >= 2 else np.zeros(2, dtype=np.float64)
+        parts = [anat]
+        if bool(graph.get("has_clin_meta", False)) and "x_clin" in graph:
+            parts.insert(0, graph["x_clin"].detach().cpu().numpy().astype(np.float64).ravel())
+        else:
+            parts.insert(0, np.zeros(3, dtype=np.float64))
+        for key in ("x_rad", "x_dose"):
+            arr_k = graph[key].detach().cpu().numpy().astype(np.float64)
+            if arr_k.shape[0] > 1:
+                med_k = np.median(arr_k, axis=0)
+                parts.extend([np.mean(arr_k, axis=0), med_k, np.std(arr_k, axis=0)])
+            else:
+                parts.extend([arr_k[0], arr_k[0], np.zeros(arr_k.shape[1], dtype=np.float64)])
+        return np.nan_to_num(np.concatenate(parts), nan=0.0, posinf=0.0, neginf=0.0)
     else:
         raise ValueError(f"Unknown feature mode: {mode}")
 
@@ -67,6 +85,7 @@ def _fit_predict_tabular_binary(
     *,
     kind: str = "gbdt",
     seed: int = 42,
+    k_best: int = 12,
 ) -> tuple[np.ndarray, np.ndarray]:
     if len(np.unique(y_tr)) < 2:
         const_p = float(np.mean(y_tr))
@@ -93,7 +112,7 @@ def _fit_predict_tabular_binary(
             np.full(len(X_ho), const_p, dtype=np.float64),
         )
 
-    k_best = min(12, int(X_tr_v.shape[1]))
+    k_best = min(k_best, int(X_tr_v.shape[1]))
     if X_tr_v.shape[1] > k_best:
         selector = SelectKBest(f_classif, k=k_best)
         X_tr_v = np.nan_to_num(selector.fit_transform(X_tr_v, y_tr), nan=0.0, posinf=0.0, neginf=0.0)
@@ -145,6 +164,7 @@ def run_tabular_baseline_fold(
     mode: str,
     kind: str,
     seed: int = 42,
+    k_best: int = 12,
 ) -> dict[str, np.ndarray]:
     """Train & predict one CV fold for Clinical LR / Tabular Radiomics / Radiomics+EQD2 ablation."""
     tr_lbl = [g for g in train_graphs if g["has_clinical_label"]]
@@ -166,14 +186,84 @@ def run_tabular_baseline_fold(
     y_frag_tr = np.array([int(round(float(g["y_frag"]))) for g in tr_lbl], dtype=np.int32)
     y_inst_tr = np.array([int(round(float(g["y_instab"]))) for g in tr_lbl], dtype=np.int32)
 
-    vf, hf = _fit_predict_tabular_binary(X_tr, y_frag_tr, X_val, X_ho, kind=kind, seed=seed)
-    vi, hi = _fit_predict_tabular_binary(X_tr, y_inst_tr, X_val, X_ho, kind=kind, seed=seed + 1)
+    vf, hf = _fit_predict_tabular_binary(X_tr, y_frag_tr, X_val, X_ho, kind=kind, seed=seed, k_best=k_best)
+    vi, hi = _fit_predict_tabular_binary(
+        X_tr, y_inst_tr, X_val, X_ho, kind=kind, seed=seed + 1, k_best=k_best
+    )
     return {
         "val_frag": vf,
         "val_instab": vi,
         "ho_frag": hf,
         "ho_instab": hi,
     }
+
+
+def run_feature_fusion_fold(
+    train_graphs: list[dict[str, Any]],
+    val_graphs: list[dict[str, Any]],
+    holdout_graphs: list[dict[str, Any]],
+    *,
+    swin_by_pid: dict[str, np.ndarray] | None = None,
+    kind: str = "logreg",
+    seed: int = 42,
+    n_pca: int = 4,
+    k_best: int = 12,
+) -> dict[str, np.ndarray]:
+    """Patient-level feature fusion: [clin, anat, graph rad/dose stats] + in-fold PCA(Swin).
+
+    All preprocessing (scaler, top-k selection, PCA) is fit on the training fold only.
+    """
+    from sklearn.decomposition import PCA
+
+    tr_lbl = [g for g in train_graphs if g["has_clinical_label"]]
+    va_lbl = [g for g in val_graphs if g["has_clinical_label"]]
+    ho_lbl = [g for g in holdout_graphs if g["has_clinical_label"]]
+
+    def _base(graphs: list[dict[str, Any]]) -> np.ndarray:
+        if not graphs:
+            return np.empty((0, 0), dtype=np.float64)
+        return np.vstack([_aggregate_graph_nodes_to_patient_vec(g, mode="feature_fusion") for g in graphs])
+
+    def _swin(graphs: list[dict[str, Any]], d: int) -> np.ndarray:
+        if not graphs:
+            return np.empty((0, d), dtype=np.float64)
+        rows = []
+        for g in graphs:
+            emb = (swin_by_pid or {}).get(str(g["patient_id"]))
+            rows.append(emb if emb is not None else np.zeros(d, dtype=np.float64))
+        return np.vstack(rows).astype(np.float64)
+
+    X_tr = _base(tr_lbl)
+    X_va = _base(va_lbl) if va_lbl else np.empty((0, X_tr.shape[1]), dtype=np.float64)
+    X_ho = _base(ho_lbl) if ho_lbl else np.empty((0, X_tr.shape[1]), dtype=np.float64)
+
+    swin_dim = 0
+    if swin_by_pid:
+        swin_dim = int(next(iter(swin_by_pid.values())).shape[0])
+    if swin_dim > 0:
+        S_tr = _swin(tr_lbl, swin_dim)
+        S_va = _swin(va_lbl, swin_dim)
+        S_ho = _swin(ho_lbl, swin_dim)
+        n_comp = int(min(n_pca, S_tr.shape[0] - 1, S_tr.shape[1]))
+        if n_comp >= 1:
+            s_scaler = StandardScaler().fit(S_tr)
+            pca = PCA(n_components=n_comp, random_state=seed).fit(s_scaler.transform(S_tr))
+            X_tr = np.hstack([X_tr, pca.transform(s_scaler.transform(S_tr))])
+            if len(S_va):
+                X_va = np.hstack([X_va, pca.transform(s_scaler.transform(S_va))])
+            if len(S_ho):
+                X_ho = np.hstack([X_ho, pca.transform(s_scaler.transform(S_ho))])
+
+    y_frag_tr = np.array([int(round(float(g["y_frag"]))) for g in tr_lbl], dtype=np.int32)
+    y_inst_tr = np.array([int(round(float(g["y_instab"]))) for g in tr_lbl], dtype=np.int32)
+
+    vf, hf = _fit_predict_tabular_binary(
+        X_tr, y_frag_tr, X_va, X_ho, kind=kind, seed=seed, k_best=k_best
+    )
+    vi, hi = _fit_predict_tabular_binary(
+        X_tr, y_inst_tr, X_va, X_ho, kind=kind, seed=seed + 1, k_best=k_best
+    )
+    return {"val_frag": vf, "val_instab": vi, "ho_frag": hf, "ho_instab": hi}
 
 
 class StandardGCNClassifier(nn.Module):

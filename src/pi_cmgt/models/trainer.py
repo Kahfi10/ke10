@@ -25,6 +25,7 @@ from pi_cmgt.segmentation.backbone_trainer import require_cuda
 from .baselines import (
     get_patient_ct_tensor,
     load_fold_swin_backbone,
+    run_feature_fusion_fold,
     run_tabular_baseline_fold,
     train_3d_vision_baseline_fold,
     train_standard_gcn_fold,
@@ -902,6 +903,48 @@ ABLATION_SPECS: tuple[dict[str, Any], ...] = (
     {"name": "Ablation: Anchor + Graph + Swin", "use_graph": True, "use_swin": True, "use_dose": False},
 )
 
+FEATURE_FUSION_NAMES: tuple[str, ...] = (
+    "Feature Fusion: Clin+Anat+Graph (LR)",
+    "Feature Fusion: Clin+Anat+Graph+Swin-PCA (LR)",
+    "Feature Fusion: Clin+Anat+Graph+Swin-PCA (GBDT)",
+)
+
+
+def _compute_swin_embeddings(
+    data_root: Path,
+    ct_graphs: list[dict[str, Any]],
+    *,
+    device: str | torch.device,
+    crop_cache: dict[tuple[str, tuple[int, int, int]], torch.Tensor] | None,
+    vision_fold_id: int = 0,
+) -> dict[str, np.ndarray]:
+    """Extract frozen SwinUNETR encoder embeddings (per patient) once for feature-level fusion."""
+    model = load_fold_swin_backbone(
+        data_root, vision_fold_id, device=device, target_shape=(96, 96, 96), freeze_all=True
+    )
+    model.eval()
+    use_amp = str(device) == "cuda" or (isinstance(device, torch.device) and device.type == "cuda")
+    embs: dict[str, np.ndarray] = {}
+    with torch.no_grad():
+        for g in ct_graphs:
+            pid = str(g["patient_id"])
+            if pid in embs:
+                continue
+            x = get_patient_ct_tensor(
+                data_root, pid, target_shape=(96, 96, 96), crop_cache=crop_cache
+            )
+            bx = x.unsqueeze(0).to(device)
+            if use_amp:
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                    feat = model.extract_features(bx).float()
+            else:
+                feat = model.extract_features(bx).float()
+            embs[pid] = feat.cpu().numpy()[0].astype(np.float64)
+    del model
+    if use_amp:
+        torch.cuda.empty_cache()
+    return embs
+
 
 def run_repeated_cv_benchmark(
     data_root: Path,
@@ -949,8 +992,14 @@ def run_repeated_cv_benchmark(
     splits_list = list(rskf.split(np.zeros(len(ct_graphs)), strat_vec))
 
     # Store predictions[model][repeat][patient_idx] = (pf, pi)
+    # Precompute frozen Swin embeddings once for the feature-level fusion variants.
+    # Only use embeddings for the CT patients in the labeled cohort.
     ablation_names = [spec["name"] for spec in ABLATION_SPECS]
-    all_model_names = list(MODEL_ORDER) + ablation_names
+    swin_embs = _compute_swin_embeddings(
+        data_root, ct_graphs, device=device, crop_cache=crop_cache, vision_fold_id=0
+    )
+    fusion_names = list(FEATURE_FUSION_NAMES)
+    all_model_names = list(MODEL_ORDER) + ablation_names + fusion_names
     preds_map: dict[str, np.ndarray] = {
         m: np.full((n_repeats, len(ct_graphs), 2), 0.5, dtype=np.float64) for m in all_model_names
     }
@@ -1005,6 +1054,25 @@ def run_repeated_cv_benchmark(
             for pos_idx, g_idx in enumerate(va_idx):
                 preds_map[spec["name"]][rep_id, int(g_idx), 0] = float(ab_res["val_frag"][pos_idx])
                 preds_map[spec["name"]][rep_id, int(g_idx), 1] = float(ab_res["val_instab"][pos_idx])
+
+        # Feature-level fusion variants (patient-level vectors, in-fold PCA for Swin).
+        fusion_cfgs = (
+            (FEATURE_FUSION_NAMES[0], None, "logreg"),
+            (FEATURE_FUSION_NAMES[1], swin_embs, "logreg"),
+            (FEATURE_FUSION_NAMES[2], swin_embs, "gbdt"),
+        )
+        for fname, embs, fkind in fusion_cfgs:
+            ff_res = run_feature_fusion_fold(
+                tr_ct,
+                va_ct,
+                [],
+                swin_by_pid=embs,
+                kind=fkind,
+                seed=1000 + rep_id * 100 + fold_id,
+            )
+            for pos_idx, g_idx in enumerate(va_idx):
+                preds_map[fname][rep_id, int(g_idx), 0] = float(ff_res["val_frag"][pos_idx])
+                preds_map[fname][rep_id, int(g_idx), 1] = float(ff_res["val_instab"][pos_idx])
 
         if fold_id == n_splits - 1:
             print(
