@@ -1,0 +1,36 @@
+# Data & Artifacts
+/data/
+/outputs/
+/checkpoints/
+/logs/
+/result/
+/preprocessed/
+*.nii
+*.nii.gz
+*.mha
+*.mhd
+*.raw
+*.dcm
+*.zip
+*.tar
+*.tar.gz
+
+# Private paper manuscripts, figures, research plans & campus documents (kept local only)
+/docs/
+rencana_kerja_*.md
+*.pdf
+scripts/make_manuscript_figures.py
+
+# Python environments & caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+*.egg-info/
+build/
+dist/
+.ipynb_checkpoints/
+.DS_Store
+Thumbs.db
